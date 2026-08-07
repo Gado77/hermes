@@ -43,15 +43,34 @@ if (-not $isListening) {
 }
 
 Write-Host "[Always-On] Wake Daemon is LISTENING!"
-Write-Host "[Always-On] Starting Hermes Web UI..."
 
-# Start web
-# Note: In production you might use 'npm start' or 'vinext start'
+# Start Vinext UI in background
+Write-Host "[Always-On] Starting Hermes Web UI (vinext dev)..."
 Set-Location "$PSScriptRoot\.."
-$env:WRANGLER_LOG_PATH = ".wrangler\wrangler.log"
-& npx vinext dev
+$vinextJob = Start-Job -ScriptBlock {
+    param($dir)
+    Set-Location $dir
+    $env:WRANGLER_LOG_PATH = ".wrangler\wrangler.log"
+    & node ".\node_modules\vinext\dist\cli.js" dev --port 3000 --strictPort
+} -ArgumentList "$PSScriptRoot\.."
 
-# Cleanup
-Write-Host "[Always-On] Shutting down..."
-Stop-Job $daemonJob
-Remove-Job $daemonJob
+# Wait briefly for Vinext to bind a port (usually 3000 or 3001)
+Start-Sleep -Seconds 4
+
+# Start local-preview proxy in foreground
+Write-Host "[Always-On] Starting Proxy server (local-preview.mjs) on port 4174..."
+$env:HERMES_UI_UPSTREAM_PORT = "3000" # Assumes Vinext grabbed 3000. 
+$env:PORT = "4174"
+
+Write-Host "[Always-On] Opening Browser at http://127.0.0.1:4174"
+Start-Process "http://127.0.0.1:4174"
+
+try {
+    & node .\scripts\local-preview.mjs
+} finally {
+    Write-Host "[Always-On] Shutting down..."
+    Stop-Job $daemonJob
+    Remove-Job $daemonJob
+    Stop-Job $vinextJob
+    Remove-Job $vinextJob
+}
