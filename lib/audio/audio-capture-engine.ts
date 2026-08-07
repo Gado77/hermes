@@ -18,6 +18,8 @@ class AudioCaptureEngine {
 
   private activeDestinations = new Set<string>();
   private pcmCallbacks = new Set<PcmCallback>();
+  private pcmProduced = false;
+  public ready = false;
 
   private constructor() {}
 
@@ -42,6 +44,10 @@ class AudioCaptureEngine {
       });
 
       this.audioCtx = new AudioContext();
+      if (this.audioCtx.state === "suspended") {
+        await this.audioCtx.resume();
+      }
+
       await this.audioCtx.audioWorklet.addModule("/pcm-capture.worklet.js");
 
       const source = this.audioCtx.createMediaStreamSource(this.stream);
@@ -56,11 +62,35 @@ class AudioCaptureEngine {
       this.workletNode.port.onmessage = (e: MessageEvent<{ type: string; buffer: ArrayBuffer }>) => {
         if (e.data.type !== "pcm") return;
         
+        if (!this.pcmProduced) {
+          this.pcmProduced = true;
+          this.ready = true;
+        }
+
         // Dispatch PCM buffer to all registered callbacks
         for (const cb of this.pcmCallbacks) {
           cb(e.data.buffer);
         }
       };
+
+      // Wait until PCM is actually produced or timeout
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          if (!this.pcmProduced) {
+            this.cleanup();
+            reject(new Error("AudioWorklet failed to produce PCM frames within timeout."));
+          }
+        }, 3000);
+
+        const checkReady = setInterval(() => {
+          if (this.pcmProduced) {
+            clearTimeout(timeout);
+            clearInterval(checkReady);
+            resolve();
+          }
+        }, 50);
+      });
+
     } catch (err) {
       this.cleanup();
       throw err;
@@ -120,6 +150,9 @@ class AudioCaptureEngine {
 
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
+    
+    this.pcmProduced = false;
+    this.ready = false;
   }
 }
 

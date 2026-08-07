@@ -9,6 +9,7 @@
 
 export type SessionState =
   | "sleeping"      // not yet connected (initial)
+  | "wake_detected" // wake word triggered, waiting to connect
   | "connecting"    // fetching token + opening WS
   | "ready"         // setupComplete received, mic off
   | "listening"     // mic active, sending PCM

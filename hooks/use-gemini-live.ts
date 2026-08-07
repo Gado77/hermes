@@ -36,6 +36,8 @@ import type {
 
 // ─── Public API surface ───────────────────────────────────────────────────────
 
+export type WakeStatus = "offline" | "connecting" | "listening" | "error";
+
 export interface GeminiLiveState {
   state: SessionState;
   micActive: boolean;
@@ -57,6 +59,18 @@ export interface GeminiLiveState {
   /** true only while a logical session is active (survives reconnects). */
   isConnected: boolean;
   canToggleMic: boolean;
+
+  // Wake Word Diagnostics
+  wakeStatus: WakeStatus;
+  wakeModel: string;
+  wakeThreshold: number;
+  wakeLastError: string;
+  wakeScore: number;
+  wakePeakScore: number;
+  wakePcmFramesSent: number;
+  wakePythonFramesProcessed: number;
+  wakeCount: number;
+  captureActive: boolean;
 }
 
 export interface GeminiLiveActions {
@@ -97,6 +111,17 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const [bytesReceived, setBytesReceived] = useState(0);
   const [silenceDurationMs, setSilenceDurationMsState] = useState(initialSilenceMs);
 
+  const [wakeStatus, setWakeStatus] = useState<WakeStatus>("offline");
+  const [wakeModel, setWakeModel] = useState("—");
+  const [wakeThreshold, setWakeThreshold] = useState(0.5);
+  const [wakeLastError, setWakeLastError] = useState("");
+  const [wakeScore, setWakeScore] = useState(0);
+  const [wakePeakScore, setWakePeakScore] = useState(0);
+  const [wakePcmFramesSent, setWakePcmFramesSent] = useState(0);
+  const [wakePythonFramesProcessed, setWakePythonFramesProcessed] = useState(0);
+  const [wakeCount, setWakeCount] = useState(0);
+  const [captureActive, setCaptureActive] = useState(false);
+
   // ── Refs (mutable, no re-render) ───────────────────────────────────────────
 
   const stateRef = useRef<SessionState>("sleeping");
@@ -117,6 +142,9 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const memoryResultsCountRef = useRef(0);
   const wakeWsRef = useRef<WebSocket | null>(null);
   const wakePcmCallbackRef = useRef<((buffer: ArrayBuffer) => void) | null>(null);
+  const wakePcmFramesSentRef = useRef(0);
+  const wakePeakScoreRef = useRef(0);
+  const wakeReconnectTimeoutRef = useRef<number | null>(null);
 
   // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -689,8 +717,132 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   // ── Wake Word detector ────────────────────────────────────────────────────
 
   useEffect(() => {
-    if (state !== "sleeping") {
-      // Clean up wake detector when not sleeping
+    let isMounted = true;
+    let reconnectDelay = 1000;
+    
+    // Check capture active status periodically
+    const captureInterval = setInterval(() => {
+      setCaptureActive(audioCaptureEngine.ready);
+    }, 500);
+
+    async function startWakeDetector() {
+      if (!isMounted) return;
+      if (stateRef.current !== "sleeping" && stateRef.current !== "wake_detected") {
+        if (wakeReconnectTimeoutRef.current) {
+          clearTimeout(wakeReconnectTimeoutRef.current);
+          wakeReconnectTimeoutRef.current = null;
+        }
+        return;
+      }
+
+      setWakeStatus("connecting");
+      setWakeLastError("");
+      
+      try {
+        await audioCaptureEngine.initialize();
+        if (!isMounted) return;
+
+        audioCaptureEngine.addDestination("wake-detector");
+
+        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${protocol}//${window.location.host}/api/wake-stream`);
+        ws.binaryType = "arraybuffer";
+        wakeWsRef.current = ws;
+
+        ws.onopen = () => {
+          if (!isMounted) return;
+          console.log("[WakeDetector] Connected to wake stream");
+          reconnectDelay = 1000; // Reset backoff
+          
+          const cb = (buffer: ArrayBuffer) => {
+            if (ws?.readyState === WebSocket.OPEN) {
+              ws.send(buffer);
+              wakePcmFramesSentRef.current += 1;
+              setWakePcmFramesSent(wakePcmFramesSentRef.current);
+            }
+          };
+          
+          // Clear previous if any
+          if (wakePcmCallbackRef.current) {
+             audioCaptureEngine.offPcmData(wakePcmCallbackRef.current);
+          }
+          wakePcmCallbackRef.current = cb;
+          audioCaptureEngine.onPcmData(cb);
+        };
+
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === "string") {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.event === "ready") {
+                 setWakeStatus("listening");
+                 setWakeModel(msg.model || "—");
+                 setWakeThreshold(msg.threshold || 0.5);
+              }
+              if (msg.event === "score") {
+                 const s = msg.score || 0;
+                 setWakeScore(s);
+                 if (s > wakePeakScoreRef.current) {
+                   wakePeakScoreRef.current = s;
+                   setWakePeakScore(s);
+                 }
+              }
+              if (msg.event === "wake") {
+                console.log("[WakeDetector] Wake word detected!", msg);
+                setWakeCount(c => c + 1);
+                setStateAndRef("wake_detected");
+                
+                // Return to sleeping after 2s without connecting to Gemini
+                setTimeout(() => {
+                  if (stateRef.current === "wake_detected" && isMounted) {
+                    setStateAndRef("sleeping");
+                  }
+                }, 2000);
+              }
+            } catch {}
+          }
+        };
+
+        ws.onclose = () => {
+          console.log("[WakeDetector] Disconnected");
+          if (!isMounted) return;
+          if (wakePcmCallbackRef.current) {
+            audioCaptureEngine.offPcmData(wakePcmCallbackRef.current);
+            wakePcmCallbackRef.current = null;
+          }
+          wakeWsRef.current = null;
+          
+          if (stateRef.current === "sleeping" || stateRef.current === "wake_detected") {
+             setWakeStatus("offline");
+             wakeReconnectTimeoutRef.current = window.setTimeout(startWakeDetector, reconnectDelay);
+             reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+          }
+        };
+        
+        ws.onerror = () => {
+          setWakeLastError("WebSocket error");
+        };
+      } catch (err) {
+        console.error("[WakeDetector] Failed to initialize", err);
+        if (isMounted) {
+          setWakeStatus("error");
+          setWakeLastError(err instanceof Error ? err.message : "Initialization failed");
+          wakeReconnectTimeoutRef.current = window.setTimeout(startWakeDetector, reconnectDelay);
+          reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+        }
+      }
+    }
+
+    if (state === "sleeping" || state === "wake_detected") {
+      if (!wakeWsRef.current || wakeWsRef.current.readyState === WebSocket.CLOSED) {
+        startWakeDetector();
+      }
+    } else {
+      // Clean up if state leaves sleeping/wake_detected
+      if (wakeReconnectTimeoutRef.current) {
+        clearTimeout(wakeReconnectTimeoutRef.current);
+        wakeReconnectTimeoutRef.current = null;
+      }
       if (wakePcmCallbackRef.current) {
         audioCaptureEngine.offPcmData(wakePcmCallbackRef.current);
         wakePcmCallbackRef.current = null;
@@ -700,69 +852,23 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
         wakeWsRef.current.close();
         wakeWsRef.current = null;
       }
-      return;
+      setWakeStatus("offline");
     }
-
-    let isMounted = true;
-    let ws: WebSocket | null = null;
-
-    async function startWakeDetector() {
-      try {
-        await audioCaptureEngine.initialize();
-        if (!isMounted) return;
-
-        audioCaptureEngine.addDestination("wake-detector");
-
-        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        ws = new WebSocket(`${protocol}//${window.location.host}/api/wake-stream`);
-        ws.binaryType = "arraybuffer";
-        wakeWsRef.current = ws;
-
-        ws.onopen = () => {
-          if (!isMounted) return;
-          console.log("[WakeDetector] Connected to wake stream");
-          const cb = (buffer: ArrayBuffer) => {
-            if (ws?.readyState === WebSocket.OPEN) {
-              ws.send(buffer);
-            }
-          };
-          wakePcmCallbackRef.current = cb;
-          audioCaptureEngine.onPcmData(cb);
-        };
-
-        ws.onmessage = (ev) => {
-          if (typeof ev.data === "string") {
-            try {
-              const msg = JSON.parse(ev.data);
-              if (msg.event === "wake") {
-                console.log("[WakeDetector] Wake word detected!", msg);
-                // Trigger connection!
-                if (isMounted) connect();
-              }
-            } catch {}
-          }
-        };
-
-        ws.onclose = () => {
-          console.log("[WakeDetector] Disconnected");
-        };
-      } catch (err) {
-        console.error("[WakeDetector] Failed to initialize", err);
-      }
-    }
-
-    startWakeDetector();
 
     return () => {
       isMounted = false;
+      clearInterval(captureInterval);
+      if (wakeReconnectTimeoutRef.current) {
+        clearTimeout(wakeReconnectTimeoutRef.current);
+      }
       if (wakePcmCallbackRef.current) {
         audioCaptureEngine.offPcmData(wakePcmCallbackRef.current);
         wakePcmCallbackRef.current = null;
       }
       audioCaptureEngine.removeDestination("wake-detector");
-      if (ws) {
-        ws.close();
-        if (wakeWsRef.current === ws) wakeWsRef.current = null;
+      if (wakeWsRef.current) {
+        wakeWsRef.current.close();
+        wakeWsRef.current = null;
       }
     };
   }, [state, connect]);
@@ -803,6 +909,16 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     silenceDurationMs,
     isConnected,
     canToggleMic,
+    wakeStatus,
+    wakeModel,
+    wakeThreshold,
+    wakeLastError,
+    wakeScore,
+    wakePeakScore,
+    wakePcmFramesSent,
+    wakePythonFramesProcessed,
+    wakeCount,
+    captureActive,
     connect,
     disconnect,
     toggleMic,

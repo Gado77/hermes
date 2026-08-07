@@ -22,7 +22,8 @@ interface LiveVoiceViewProps {
 // ── State metadata ─────────────────────────────────────────────────────────────
 
 const STATE_COPY: Record<SessionState, { label: string; hint: string }> = {
-  sleeping:      { label: "Hermes",           hint: "Toque para conectar e começar a conversar" },
+  sleeping:      { label: "Dormindo",         hint: "Diga “Hey Jarvis”" },
+  wake_detected: { label: "Hey Jarvis detectado", hint: "Aguarde..." },
   connecting:    { label: "Conectando",       hint: "Abrindo sessão com Gemini Live…" },
   ready:         { label: "Pronta",           hint: "Toque no microfone para falar" },
   listening:     { label: "Ouvindo",          hint: "Fale naturalmente" },
@@ -153,7 +154,7 @@ export function LiveVoiceView({ onSwitchToClassic }: LiveVoiceViewProps) {
 
       {/* Controls */}
       <div className="lv-controls">
-        {live.state === "sleeping" || live.state === "error" ? (
+        {live.state === "error" ? (
           <button
             id="lv-btn-connect"
             className="lv-connect-btn"
@@ -161,8 +162,20 @@ export function LiveVoiceView({ onSwitchToClassic }: LiveVoiceViewProps) {
             aria-label="Conectar ao Gemini Live"
           >
             <span className="lv-connect-icon" aria-hidden="true">◉</span>
-            Conectar
+            Reconectar
           </button>
+        ) : live.state === "sleeping" || live.state === "wake_detected" ? (
+           <div className="lv-diagnostic-panel" style={{ background: "rgba(0,0,0,0.5)", padding: "16px", borderRadius: "12px", border: "1px solid rgba(255,255,255,0.1)", fontSize: "13px", color: "#ccc", display: "grid", gap: "8px", width: "100%", maxWidth: "300px" }}>
+             <div className="lv-diag-header" style={{ color: "#a855f7", fontWeight: "bold", marginBottom: "8px" }}>Wake Diagnostics</div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Status:</span> <strong style={{ color: live.wakeStatus === "listening" ? "#4ade80" : "#fca5a5" }}>{live.wakeStatus}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Model:</span> <strong>{live.wakeModel}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Threshold:</span> <strong>{live.wakeThreshold}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Last Score:</span> <strong>{live.wakeScore.toFixed(3)}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Peak Score:</span> <strong>{live.wakePeakScore.toFixed(3)}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>PCM Frames:</span> <strong>{live.wakePcmFramesSent}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Wake Count:</span> <strong>{live.wakeCount}</strong></div>
+             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Capture Active:</span> <strong style={{ color: live.captureActive ? "#4ade80" : "#fca5a5" }}>{live.captureActive ? "Yes" : "No"}</strong></div>
+           </div>
         ) : (
           <>
             <button
