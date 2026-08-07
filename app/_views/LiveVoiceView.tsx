@@ -167,6 +167,11 @@ export function LiveVoiceView({ onSwitchToClassic }: LiveVoiceViewProps) {
         ) : live.state === "sleeping" || live.state === "wake_detected" ? (
            <div className="lv-diagnostic-panel" style={{ background: "rgba(0,0,0,0.5)", padding: "16px", borderRadius: "12px", border: "1px solid rgba(255,255,255,0.1)", fontSize: "13px", color: "#ccc", display: "grid", gap: "8px", width: "100%", maxWidth: "300px" }}>
              <div className="lv-diag-header" style={{ color: "#a855f7", fontWeight: "bold", marginBottom: "8px" }}>Wake Diagnostics</div>
+             {live.wakeStatus !== "listening" && (
+                <div style={{ background: "rgba(239,68,68,0.2)", color: "#fca5a5", padding: "8px", borderRadius: "8px", textAlign: "center", marginBottom: "8px" }}>
+                   <strong>Wake service offline</strong>
+                </div>
+             )}
              <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Status:</span> <strong style={{ color: live.wakeStatus === "listening" ? "#4ade80" : "#fca5a5" }}>{live.wakeStatus}</strong></div>
              <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Model:</span> <strong>{live.wakeModel}</strong></div>
              <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Threshold:</span> <strong>{live.wakeThreshold}</strong></div>

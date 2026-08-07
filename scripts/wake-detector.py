@@ -36,16 +36,28 @@ def main():
 
     # Verify if model exists or is predefined
     pretrained_models = openwakeword.get_pretrained_model_paths("onnx")
-    pretrained_names = [os.path.basename(p).replace(".onnx", "").replace("_v0.1", "") for p in pretrained_models]
     
-    if args.model not in pretrained_names and not os.path.exists(args.model):
+    # Try to find the actual file path
+    actual_model_path = None
+    if os.path.exists(args.model):
+        actual_model_path = args.model
+    else:
+        for p in pretrained_models:
+            basename = os.path.basename(p).replace(".onnx", "").replace("_v0.1", "")
+            if basename == args.model or os.path.basename(p) == args.model:
+                if os.path.exists(p):
+                    actual_model_path = p
+                break
+    
+    if not actual_model_path:
         logging.error(f"Model '{args.model}' not found in pre-trained models or local paths.")
+        logging.error("Did you run download_models()?")
         sys.exit(1)
 
     # Initialize openWakeWord Model
-    logging.info(f"Loading openWakeWord model: {args.model}")
+    logging.info(f"Loading openWakeWord model from: {actual_model_path}")
     try:
-        oww_model = Model(wakeword_models=[args.model], inference_framework="onnx")
+        oww_model = Model(wakeword_models=[actual_model_path], inference_framework="onnx")
     except Exception as e:
         logging.error(f"Failed to load openWakeWord model: {e}")
         sys.exit(1)
