@@ -3,6 +3,8 @@ import { createServer, request } from "node:http";
 import { request as secureRequest } from "node:https";
 import { homedir } from "node:os";
 import { extname, join, normalize } from "node:path";
+import { WebSocketServer } from "ws";
+import { Socket } from "node:net";
 
 // ── Gemini Live token helpers ─────────────────────────────────────────────────
 // Read a variable from .env.local without leaking it to process.env.
@@ -170,7 +172,9 @@ const mime = {
   ".png": "image/png",
 };
 
-createServer((req, res) => {
+const wss = new WebSocketServer({ noServer: true });
+
+const server = createServer((req, res) => {
   const pathname = decodeURIComponent(new URL(req.url || "/", "http://localhost").pathname);
   if (pathname === "/favicon.ico") {
     res.writeHead(204);
@@ -235,32 +239,6 @@ createServer((req, res) => {
       if (payload) upstreamReq.write(payload);
       upstreamReq.end();
     });
-    return;
-  }
-  if (pathname === "/api/arkan/status") {
-
-    const configuredUrl = hermesEnv("ARKAN_VAULT_URL") || "http://127.0.0.1:8765";
-    const target = new URL("/api/v1/system/status", configuredUrl);
-    const requestImpl = target.protocol === "https:" ? secureRequest : request;
-    const arkan = requestImpl(
-      { hostname: target.hostname, port: target.port || undefined, path: target.pathname, method: "GET" },
-      (upstream) => {
-        let body = "";
-        upstream.setEncoding("utf8");
-        upstream.on("data", (chunk) => { body += chunk; });
-        upstream.on("end", () => {
-          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-          res.end(upstream.statusCode === 200 ? body : JSON.stringify({ online: false }));
-        });
-      },
-    );
-    arkan.on("error", () => {
-      if (res.writableEnded) return;
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ online: false, memories: 7, files: 2 }));
-    });
-    arkan.setTimeout(2000, () => arkan.destroy(new Error("Arkan status timeout")));
-    arkan.end();
     return;
   }
   if (pathname === "/api/hermes/chat" && req.method === "POST") {
@@ -339,7 +317,44 @@ createServer((req, res) => {
     res.end("Hermes UI indisponível");
   });
   req.pipe(proxy);
-}).listen(port, "0.0.0.0", () => {
+});
+
+server.on("upgrade", (req, socket, head) => {
+  const pathname = decodeURIComponent(new URL(req.url || "/", "http://localhost").pathname);
+  if (pathname === "/api/wake-stream") {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const tcpClient = new Socket();
+      tcpClient.connect(8766, "127.0.0.1", () => {
+        // Connected to Wake Word Python Daemon
+      });
+
+      ws.on("message", (msg) => {
+        if (tcpClient.writable) tcpClient.write(msg);
+      });
+
+      let textBuffer = "";
+      tcpClient.on("data", (data) => {
+        textBuffer += data.toString("utf8");
+        const lines = textBuffer.split("\n");
+        textBuffer = lines.pop() || "";
+        for (const line of lines) {
+          if (line.trim()) {
+            if (ws.readyState === ws.OPEN) ws.send(line);
+          }
+        }
+      });
+
+      ws.on("close", () => tcpClient.destroy());
+      tcpClient.on("close", () => ws.close());
+      tcpClient.on("error", () => ws.close());
+    });
+  } else {
+    // Drop unexpected WS upgrades
+    socket.destroy();
+  }
+});
+
+server.listen(port, "0.0.0.0", () => {
   console.log(`Hermes UI local em http://127.0.0.1:${port}`);
   startHermesWarmup();
 });

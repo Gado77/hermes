@@ -18,12 +18,10 @@
 import { NextRequest, NextResponse } from "next/server";
 
 const TOOL_ALLOWLIST = new Set(["arkan_recall", "arkan_remember"]);
-const ARKAN_BASE = process.env.ARKAN_VAULT_URL ?? "http://127.0.0.1:8765";
 const MAX_PAYLOAD_CHARS = 5000;
 const RECALL_LIMIT_MAX = 5;
 const RECALL_LIMIT_DEFAULT = 4;
-const EXCERPT_MAX = 200;
-const TOOL_TIMEOUT_MS = 1000;
+
 
 // ── Validation helpers ────────────────────────────────────────────────────────
 
@@ -68,6 +66,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   return NextResponse.json({ error: "Unknown tool" }, { status: 400 });
 }
 
+import { arkanSearch, arkanCreate } from "@/lib/arkan-client";
+
 // ── arkan_recall ──────────────────────────────────────────────────────────────
 
 async function handleRecall(
@@ -79,38 +79,9 @@ async function handleRecall(
 
   const rawLimit = typeof args.limit === "number" ? Math.min(args.limit, RECALL_LIMIT_MAX) : RECALL_LIMIT_DEFAULT;
   const limit = Math.max(1, Math.min(rawLimit, RECALL_LIMIT_MAX));
-  const project = typeof args.project === "string" ? args.project : undefined;
-
-  const params = new URLSearchParams({ q: query, limit: String(limit), mode: "hybrid" });
-  if (project) params.set("project", project);
-  const url = `${ARKAN_BASE}/api/v1/memories/search?${params}`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TOOL_TIMEOUT_MS);
 
   try {
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      return NextResponse.json({ error: "memory_unavailable" });
-    }
-
-    const raw = await res.json() as Array<Record<string, unknown>>;
-
-    // Map to safe subset + excerpt.
-    const results = raw.map((item) => {
-      const content = typeof item.content === "string" ? item.content : "";
-      return {
-        id: item.id ?? "",
-        title: item.title ?? "",
-        summary: item.summary ?? null,
-        excerpt: content.slice(0, EXCERPT_MAX),
-        project: item.project ?? null,
-        tags: Array.isArray(item.tags) ? item.tags : [],
-        created_at: item.created_at ?? "",
-      };
-    });
+    const results = await arkanSearch(query, limit);
 
     // Enforce combined payload limit.
     let combined = JSON.stringify(results);
@@ -130,10 +101,6 @@ async function handleRecall(
 
     return NextResponse.json({ results });
   } catch (err: unknown) {
-    clearTimeout(timer);
-    if ((err as { name?: string }).name === "AbortError") {
-      return NextResponse.json({ error: "memory_unavailable" });
-    }
     return NextResponse.json({ error: "memory_unavailable" });
   }
 }
@@ -155,7 +122,6 @@ async function handleRemember(
     ? (args.tags as unknown[]).filter((t): t is string => typeof t === "string")
     : [];
 
-  const url = `${ARKAN_BASE}/api/v1/memories`;
   const arkanBody = {
     type: "memory",   // always force type=memory, never trust client
     title,
@@ -169,29 +135,11 @@ async function handleRemember(
     },
   };
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TOOL_TIMEOUT_MS);
-
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(arkanBody),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      return NextResponse.json({ error: "memory_unavailable" });
-    }
-
-    const data = await res.json() as { id?: string };
-    return NextResponse.json({ id: data.id ?? null, saved: true });
+    // arkan_remember uses 1500ms timeout
+    const result = await arkanCreate(arkanBody, 1500);
+    return NextResponse.json({ id: result.id, saved: true });
   } catch (err: unknown) {
-    clearTimeout(timer);
-    if ((err as { name?: string }).name === "AbortError") {
-      return NextResponse.json({ error: "memory_unavailable" });
-    }
     return NextResponse.json({ error: "memory_unavailable" });
   }
 }

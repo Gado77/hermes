@@ -15,9 +15,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-
-const ARKAN_BASE = process.env.ARKAN_VAULT_URL ?? "http://127.0.0.1:8765";
-const PERSIST_TIMEOUT_MS = 2000;
+import { arkanCreate } from "@/lib/arkan-client";
 
 // In-memory dedup store (process-lifetime TTL; sufficient for MVP).
 // Map<sessionId, timestamp>
@@ -97,32 +95,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     },
   };
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PERSIST_TIMEOUT_MS);
-
   try {
-    const res = await fetch(`${ARKAN_BASE}/api/v1/memories`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(arkanBody),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      // Remove from dedup map so a retry is possible.
-      persistedSessions.delete(sessionId);
-      return NextResponse.json({ error: "arkan_unavailable" }, { status: 502 });
-    }
-
-    const data = await res.json() as { id?: string };
-    return NextResponse.json({ saved: true, id: data.id ?? null });
+    const result = await arkanCreate(arkanBody, 2000);
+    return NextResponse.json({ saved: true, id: result.id });
   } catch (err: unknown) {
-    clearTimeout(timer);
     persistedSessions.delete(sessionId);
-    if ((err as { name?: string }).name === "AbortError") {
-      return NextResponse.json({ error: "arkan_timeout" }, { status: 504 });
-    }
     return NextResponse.json({ error: "arkan_unavailable" }, { status: 502 });
   }
 }

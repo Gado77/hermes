@@ -22,6 +22,7 @@ import {
   GEMINI_LIVE_WS,
   HERMES_SYSTEM_INSTRUCTION,
 } from "../lib/gemini-live/constants";
+import { audioCaptureEngine } from "../lib/audio/audio-capture-engine";
 import type {
   FunctionCall,
   FunctionResponse,
@@ -102,11 +103,8 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const sessionRef = useRef<LogicalSession | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const audioQueueRef = useRef<AudioPlaybackQueue | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const setupCompleteRef = useRef(false);
+  const pcmCallbackRef = useRef<((buffer: ArrayBuffer) => void) | null>(null);
   const metricsRef = useRef<Metrics>({});
   const bytesSentRef = useRef(0);
   const bytesReceivedRef = useRef(0);
@@ -117,6 +115,8 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const inputTranscriptRef = useRef("");
   const outputTranscriptRef = useRef("");
   const memoryResultsCountRef = useRef(0);
+  const wakeWsRef = useRef<WebSocket | null>(null);
+  const wakePcmCallbackRef = useRef<((buffer: ArrayBuffer) => void) | null>(null);
 
   // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -157,7 +157,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   // ── Mic level visualiser ───────────────────────────────────────────────────
 
   function startMicLevelLoop() {
-    const analyser = analyserRef.current;
+    const analyser = audioCaptureEngine.getAnalyser();
     if (!analyser) return;
     const levels = new Uint8Array(analyser.fftSize);
     function loop() {
@@ -537,31 +537,15 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
 
   async function startMic() {
     if (!setupCompleteRef.current) return;
-    if (audioCtxRef.current) return;
+    if (pcmCallbackRef.current) return; // Already listening
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    streamRef.current = stream;
+    await audioCaptureEngine.initialize();
+    audioCaptureEngine.addDestination("gemini-live");
 
-    const ctx = new AudioContext();
-    audioCtxRef.current = ctx;
-    await ctx.audioWorklet.addModule("/pcm-capture.worklet.js");
-    const source = ctx.createMediaStreamSource(stream);
-    const worklet = new AudioWorkletNode(ctx, "pcm-capture");
-    workletNodeRef.current = worklet;
-    source.connect(worklet);
-    worklet.connect(ctx.destination);
-
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    source.connect(analyser);
-    analyserRef.current = analyser;
     startMicLevelLoop();
 
     let firstSent = false;
-    worklet.port.onmessage = (e: MessageEvent<{ type: string; buffer: ArrayBuffer }>) => {
-      if (e.data.type !== "pcm") return;
+    const cb = (buffer: ArrayBuffer) => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       if (!setupCompleteRef.current) return;
@@ -573,7 +557,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       }
       mark("last_voice_activity");
 
-      const b64 = arrayBufferToBase64(e.data.buffer);
+      const b64 = arrayBufferToBase64(buffer);
       const msg = JSON.stringify({
         realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: b64 } },
       });
@@ -582,19 +566,21 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       setBytesSent(bytesSentRef.current);
     };
 
+    pcmCallbackRef.current = cb;
+    audioCaptureEngine.onPcmData(cb);
+
     setMicActive(true);
     setStateAndRef("listening");
   }
 
   function stopMic() {
     stopMicLevelLoop();
-    workletNodeRef.current?.disconnect();
-    workletNodeRef.current = null;
-    audioCtxRef.current?.close().catch(() => {});
-    audioCtxRef.current = null;
-    analyserRef.current = null;
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
+    if (pcmCallbackRef.current) {
+      audioCaptureEngine.offPcmData(pcmCallbackRef.current);
+      pcmCallbackRef.current = null;
+    }
+    audioCaptureEngine.removeDestination("gemini-live");
+    
     setMicActive(false);
     if (stateRef.current === "listening") setStateAndRef("ready");
   }
@@ -699,6 +685,87 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       sessionRef.current = null;
     }
   }, []);
+
+  // ── Wake Word detector ────────────────────────────────────────────────────
+
+  useEffect(() => {
+    if (state !== "sleeping") {
+      // Clean up wake detector when not sleeping
+      if (wakePcmCallbackRef.current) {
+        audioCaptureEngine.offPcmData(wakePcmCallbackRef.current);
+        wakePcmCallbackRef.current = null;
+      }
+      audioCaptureEngine.removeDestination("wake-detector");
+      if (wakeWsRef.current) {
+        wakeWsRef.current.close();
+        wakeWsRef.current = null;
+      }
+      return;
+    }
+
+    let isMounted = true;
+    let ws: WebSocket | null = null;
+
+    async function startWakeDetector() {
+      try {
+        await audioCaptureEngine.initialize();
+        if (!isMounted) return;
+
+        audioCaptureEngine.addDestination("wake-detector");
+
+        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(`${protocol}//${window.location.host}/api/wake-stream`);
+        ws.binaryType = "arraybuffer";
+        wakeWsRef.current = ws;
+
+        ws.onopen = () => {
+          if (!isMounted) return;
+          console.log("[WakeDetector] Connected to wake stream");
+          const cb = (buffer: ArrayBuffer) => {
+            if (ws?.readyState === WebSocket.OPEN) {
+              ws.send(buffer);
+            }
+          };
+          wakePcmCallbackRef.current = cb;
+          audioCaptureEngine.onPcmData(cb);
+        };
+
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === "string") {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.event === "wake") {
+                console.log("[WakeDetector] Wake word detected!", msg);
+                // Trigger connection!
+                if (isMounted) connect();
+              }
+            } catch {}
+          }
+        };
+
+        ws.onclose = () => {
+          console.log("[WakeDetector] Disconnected");
+        };
+      } catch (err) {
+        console.error("[WakeDetector] Failed to initialize", err);
+      }
+    }
+
+    startWakeDetector();
+
+    return () => {
+      isMounted = false;
+      if (wakePcmCallbackRef.current) {
+        audioCaptureEngine.offPcmData(wakePcmCallbackRef.current);
+        wakePcmCallbackRef.current = null;
+      }
+      audioCaptureEngine.removeDestination("wake-detector");
+      if (ws) {
+        ws.close();
+        if (wakeWsRef.current === ws) wakeWsRef.current = null;
+      }
+    };
+  }, [state, connect]);
 
   // ── Cleanup on unmount ────────────────────────────────────────────────────
 
