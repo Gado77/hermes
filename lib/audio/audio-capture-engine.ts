@@ -21,6 +21,18 @@ class AudioCaptureEngine {
   private pcmProduced = false;
   public ready = false;
 
+  // Ring Buffer for Pre-Roll
+  private ringBuffer: Int16Array | null = null;
+  private ringPos = 0;
+  private ringFull = false;
+
+  // Transition Buffer State
+  private transitionMode = false;
+  private preRollSnap: Int16Array[] = [];
+  private postWakeBuffer: Int16Array[] = [];
+  private postWakeFrames = 0;
+  private maxPostWakeFrames = 0;
+
   private constructor() {}
 
   public static getInstance(): AudioCaptureEngine {
@@ -67,6 +79,30 @@ class AudioCaptureEngine {
           this.ready = true;
         }
 
+        if (this.ringBuffer) {
+          const incoming = new Int16Array(e.data.buffer);
+          
+          if (this.transitionMode) {
+            // In transition mode, route everything to postWakeBuffer up to a limit
+            if (this.postWakeFrames < this.maxPostWakeFrames) {
+               // Clone buffer to store safely
+               const copy = new Int16Array(incoming);
+               this.postWakeBuffer.push(copy);
+               this.postWakeFrames += copy.length;
+            }
+          } else {
+            // Normal mode: keep updating the ring buffer
+            for (let i = 0; i < incoming.length; i++) {
+              this.ringBuffer[this.ringPos] = incoming[i];
+              this.ringPos++;
+              if (this.ringPos >= this.ringBuffer.length) {
+                this.ringPos = 0;
+                this.ringFull = true;
+              }
+            }
+          }
+        }
+
         // Dispatch PCM buffer to all registered callbacks
         for (const cb of this.pcmCallbacks) {
           cb(e.data.buffer);
@@ -77,7 +113,7 @@ class AudioCaptureEngine {
       await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(() => {
           if (!this.pcmProduced) {
-            this.cleanup();
+            this.shutdown();
             reject(new Error("AudioWorklet failed to produce PCM frames within timeout."));
           }
         }, 3000);
@@ -92,7 +128,7 @@ class AudioCaptureEngine {
       });
 
     } catch (err) {
-      this.cleanup();
+      this.shutdown();
       throw err;
     }
   }
@@ -105,13 +141,86 @@ class AudioCaptureEngine {
   }
 
   /**
-   * Remove a destination. If no destinations remain, the mic is turned off completely.
+   * Remove a destination. Does NOT completely destroy the microphone engine automatically,
+   * to allow smooth atomic transfers.
    */
   public removeDestination(id: string) {
     this.activeDestinations.delete(id);
-    if (this.activeDestinations.size === 0) {
-      this.cleanup();
+    // Removed automatic cleanup here: we want the MediaStream to survive Always-On.
+  }
+
+  /**
+   * Start a transition to freeze the pre-roll and start accumulating post-wake.
+   */
+  public beginWakeTransition(opts: { preRollMs: number; maxPostWakeMs: number }) {
+    this.transitionMode = true;
+    this.postWakeBuffer = [];
+    this.postWakeFrames = 0;
+    this.maxPostWakeFrames = (opts.maxPostWakeMs * 16000) / 1000;
+    
+    const preRollFrames = Math.floor((opts.preRollMs * 16000) / 1000);
+    this.preRollSnap = [];
+    
+    if (this.ringBuffer) {
+      const actualFrames = Math.min(preRollFrames, this.ringFull ? this.ringBuffer.length : this.ringPos);
+      if (actualFrames > 0) {
+        const snap = new Int16Array(actualFrames);
+        let readPos = this.ringPos - actualFrames;
+        if (readPos < 0) {
+           readPos += this.ringBuffer.length;
+           const part1 = this.ringBuffer.length - readPos;
+           snap.set(this.ringBuffer.subarray(readPos, this.ringBuffer.length), 0);
+           snap.set(this.ringBuffer.subarray(0, actualFrames - part1), part1);
+        } else {
+           snap.set(this.ringBuffer.subarray(readPos, this.ringPos), 0);
+        }
+        this.preRollSnap.push(snap);
+      }
     }
+  }
+
+  /**
+   * Gets the transition buffer (pre-roll + post-wake) without destroying it.
+   */
+  public getTransitionBuffer(): ArrayBuffer[] {
+    const buffers: ArrayBuffer[] = [];
+    for (const snap of this.preRollSnap) buffers.push(snap.buffer);
+    for (const pw of this.postWakeBuffer) buffers.push(pw.buffer);
+    return buffers;
+  }
+
+  /**
+   * Commits the transition, leaving transition mode.
+   */
+  public commitTransition() {
+    this.transitionMode = false;
+    this.preRollSnap = [];
+    this.postWakeBuffer = [];
+    this.postWakeFrames = 0;
+    this.ringPos = 0;
+    this.ringFull = false;
+  }
+
+  /**
+   * Rolls back the transition if something fails.
+   */
+  public cancelTransition() {
+    this.transitionMode = false;
+    this.preRollSnap = [];
+    this.postWakeBuffer = [];
+    this.postWakeFrames = 0;
+  }
+
+  /**
+   * Sets the continuous ring buffer size (e.g. 2000 ms).
+   */
+  public setRingBufferSizeMs(ms: number) {
+     const frames = Math.floor((ms * 16000) / 1000);
+     if (!this.ringBuffer || this.ringBuffer.length !== frames) {
+       this.ringBuffer = new Int16Array(frames);
+       this.ringPos = 0;
+       this.ringFull = false;
+     }
   }
 
   /**
@@ -136,9 +245,9 @@ class AudioCaptureEngine {
   }
 
   /**
-   * Completely shuts down the microphone and context.
+   * Completely shuts down the microphone and context. Must be called explicitly now.
    */
-  private cleanup() {
+  public shutdown() {
     this.workletNode?.disconnect();
     this.workletNode = null;
 

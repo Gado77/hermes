@@ -220,11 +220,11 @@ const server = createServer((req, res) => {
       const payload = chunks.length ? Buffer.concat(chunks) : null;
       const upstreamReq = request(
         {
-          hostname: "127.0.0.1",
+          hostname: "localhost",
           port: upstreamPort,
           path: req.url,
           method: req.method,
-          headers: { ...req.headers, host: `127.0.0.1:${upstreamPort}` },
+          headers: { ...req.headers, host: `localhost:${upstreamPort}` },
         },
         (upstreamRes) => {
           res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
@@ -306,7 +306,7 @@ const server = createServer((req, res) => {
   }
 
   const proxy = request(
-    { hostname: "127.0.0.1", port: upstreamPort, path: req.url, method: req.method, headers: req.headers },
+    { hostname: "localhost", port: upstreamPort, path: req.url, method: req.method, headers: req.headers },
     (upstream) => {
       res.writeHead(upstream.statusCode || 502, upstream.headers);
       upstream.pipe(res);

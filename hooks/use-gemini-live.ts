@@ -56,7 +56,7 @@ export interface GeminiLiveState {
   bytesSent: number;
   bytesReceived: number;
   silenceDurationMs: number;
-  /** true only while a logical session is active (survives reconnects). */
+  /** true only while a logical session is active AND setup is complete (survives reconnects). */
   isConnected: boolean;
   canToggleMic: boolean;
 
@@ -145,6 +145,10 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const wakePcmFramesSentRef = useRef(0);
   const wakePeakScoreRef = useRef(0);
   const wakeReconnectTimeoutRef = useRef<number | null>(null);
+  const wakeActivationRef = useRef(false);
+  const activationSourceRef = useRef<"manual" | "wake">("manual");
+  const idleTimeoutRef = useRef<number | null>(null);
+  const wakeTransitionTimeoutRef = useRef<number | null>(null);
 
   // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -170,6 +174,32 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     silenceDurationMsRef.current = ms;
     setSilenceDurationMsState(ms);
   }
+
+  // ── Conversation Idle Timeout (45s) ────────────────────────────────────────
+
+  const resetIdleTimeout = useCallback(() => {
+    if (idleTimeoutRef.current) {
+      window.clearTimeout(idleTimeoutRef.current);
+      idleTimeoutRef.current = null;
+    }
+    // Only arm if we are in a live session (setup complete)
+    if (stateRef.current !== "sleeping" && stateRef.current !== "error") {
+      idleTimeoutRef.current = window.setTimeout(() => {
+        // Disconnect gently and let it fall back to sleeping
+        if (stateRef.current !== "sleeping") {
+          console.log("[GeminiLive] 45s idle timeout reached. Disconnecting session.");
+          void disconnect();
+        }
+      }, 45000);
+    }
+  }, []);
+
+  // Make sure to clean up the idle timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (idleTimeoutRef.current) window.clearTimeout(idleTimeoutRef.current);
+    };
+  }, []);
 
   // ── Session timer ──────────────────────────────────────────────────────────
 
@@ -329,7 +359,16 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     if (msg.setupComplete !== undefined) {
       setupCompleteRef.current = true;
       mark("session_setup_complete");
-      setStateAndRef("ready");
+      
+      if (activationSourceRef.current === "wake") {
+        if (wakeTransitionTimeoutRef.current) {
+          window.clearTimeout(wakeTransitionTimeoutRef.current);
+          wakeTransitionTimeoutRef.current = null;
+        }
+        void startMic();
+      } else {
+        setStateAndRef("ready");
+      }
       return;
     }
 
@@ -349,6 +388,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
 
     // toolCall — multiple function calls, one response
     if (msg.toolCall) {
+      resetIdleTimeout();
       const tc = msg.toolCall as Record<string, unknown>;
       const functionCalls = (tc.functionCalls as FunctionCall[] | undefined) ?? [];
       if (functionCalls.length > 0) {
@@ -362,6 +402,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     if (serverContent) {
       // interrupted (barge-in)
       if (serverContent.interrupted) {
+        resetIdleTimeout();
         mark("interruption_detected");
         setStateAndRef("interrupted");
         setInterruptCount((n) => n + 1);
@@ -374,6 +415,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       // modelTurn
       const modelTurn = serverContent.modelTurn as Record<string, unknown> | undefined;
       if (modelTurn) {
+        resetIdleTimeout();
         const parts = (modelTurn.parts as Record<string, unknown>[]) ?? [];
         for (const part of parts) {
           const inlineData = part.inlineData as Record<string, unknown> | undefined;
@@ -390,7 +432,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
               setStateAndRef("speaking");
             }
             const isFirst = !metricsRef.current.first_output_audio_played;
-            queue.enqueue(buf, isFirst ? () => mark("first_output_audio_played") : undefined);
+            queue.enqueue(buf, isFirst ? () => { mark("first_output_audio_played"); resetIdleTimeout(); } : undefined);
             if (isFirst) setStateAndRef("speaking");
           }
           if (typeof part.text === "string") {
@@ -405,6 +447,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       if (inputTranscription) {
         const text = (inputTranscription.transcript as string) ?? "";
         if (text) {
+          resetIdleTimeout();
           setInputTranscript((prev) => prev + text);
           inputTranscriptRef.current += text;
           mark("speech_end_detected");
@@ -584,6 +627,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
         mark("speech_started");
       }
       mark("last_voice_activity");
+      resetIdleTimeout();
 
       const b64 = arrayBufferToBase64(buffer);
       const msg = JSON.stringify({
@@ -651,6 +695,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
 
   const connect = useCallback(async () => {
     if (stateRef.current !== "sleeping" && stateRef.current !== "error") return;
+    activationSourceRef.current = "manual";
     setStateAndRef("connecting");
     setLastError("");
     setWsCloseCode(null);
@@ -685,6 +730,82 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       setLastError(err instanceof Error ? err.message : "Falha ao conectar");
       setStateAndRef("error");
       sessionRef.current = null;
+    }
+  }, []);
+
+  // ── Internal: Wake Activation ──────────────────────────────────────────────
+
+  function rollbackWakeActivation() {
+    if (wakeTransitionTimeoutRef.current) {
+      window.clearTimeout(wakeTransitionTimeoutRef.current);
+      wakeTransitionTimeoutRef.current = null;
+    }
+    audioCaptureEngine.cancelTransition();
+    wakeActivationRef.current = false;
+    activationSourceRef.current = "manual";
+    
+    const ws = wsRef.current;
+    if (ws) ws.close();
+    wsRef.current = null;
+    sessionRef.current = null;
+    
+    // Rearm wake visually
+    setStateAndRef("sleeping");
+    setWakeStatus("listening");
+  }
+
+  const activateFromWake = useCallback(async () => {
+    if (wakeActivationRef.current) return;
+    wakeActivationRef.current = true;
+    activationSourceRef.current = "wake";
+    
+    // Set up a 10-second global timeout for the transition
+    wakeTransitionTimeoutRef.current = window.setTimeout(() => {
+      console.error("[GeminiLive] Wake transition timed out (10s)");
+      rollbackWakeActivation();
+    }, 10000);
+
+    setStateAndRef("wake_detected");
+    mark("wake_detected_at");
+
+    // Begin capturing transition buffer (preRoll: 350ms, maxPostWake: 10s)
+    audioCaptureEngine.beginWakeTransition({ preRollMs: 350, maxPostWakeMs: 10000 });
+    
+    setStateAndRef("connecting");
+    mark("gemini_connect_started");
+    
+    setLastError("");
+    setWsCloseCode(null);
+    metricsRef.current = { wake_detected_at: metricsRef.current.wake_detected_at, gemini_connect_started: metricsRef.current.gemini_connect_started };
+    setMetrics({});
+    inputTranscriptRef.current = "";
+    outputTranscriptRef.current = "";
+    setInputTranscript("");
+    setOutputTranscript("");
+    bytesSentRef.current = 0;
+    bytesReceivedRef.current = 0;
+    setBytesSent(0);
+    setBytesReceived(0);
+    memoryResultsCountRef.current = 0;
+
+    const logicalSession: LogicalSession = {
+      sessionId: crypto.randomUUID(),
+      connectionId: "",
+      resumptionHandle: undefined,
+      startedAt: performance.now(),
+      persisted: false,
+    };
+    sessionRef.current = logicalSession;
+
+    const queue = new AudioPlaybackQueue();
+    audioQueueRef.current = queue;
+
+    try {
+      await openConnection(logicalSession, queue);
+      // Wait for setupComplete (handled in handleWsMessage)
+    } catch (err) {
+      setLastError(err instanceof Error ? err.message : "Falha ao conectar Gemini via Wake");
+      rollbackWakeActivation();
     }
   }, []);
 
@@ -744,8 +865,15 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
 
         audioCaptureEngine.addDestination("wake-detector");
 
-        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${protocol}//${window.location.host}/api/wake-stream`);
+        const getWakeWebSocketUrl = () => {
+          if (process.env.NEXT_PUBLIC_WAKE_WS_URL) {
+            return process.env.NEXT_PUBLIC_WAKE_WS_URL;
+          }
+          const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+          return `${protocol}//${window.location.host}/api/wake-stream`;
+        };
+        const wsUrl = getWakeWebSocketUrl();
+        const ws = new WebSocket(wsUrl);
         ws.binaryType = "arraybuffer";
         wakeWsRef.current = ws;
 
@@ -790,14 +918,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
               if (msg.event === "wake") {
                 console.log("[WakeDetector] Wake word detected!", msg);
                 setWakeCount(c => c + 1);
-                setStateAndRef("wake_detected");
-                
-                // Return to sleeping after 2s without connecting to Gemini
-                setTimeout(() => {
-                  if (stateRef.current === "wake_detected" && isMounted) {
-                    setStateAndRef("sleeping");
-                  }
-                }, 2000);
+                void activateFromWake();
               }
             } catch {}
           }
@@ -852,7 +973,8 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
         wakeWsRef.current.close();
         wakeWsRef.current = null;
       }
-      setWakeStatus("offline");
+      // Delay to avoid setting state synchronously in an effect
+      Promise.resolve().then(() => setWakeStatus("offline"));
     }
 
     return () => {
@@ -885,7 +1007,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
 
   // ── Derived state ──────────────────────────────────────────────────────────
 
-  const isConnected = stateRef.current !== "sleeping" && stateRef.current !== "error";
+  const isConnected = sessionRef.current !== null && wsRef.current?.readyState === WebSocket.OPEN && setupCompleteRef.current;
   const canToggleMic =
     state === "ready" || state === "listening" || state === "speaking" || state === "thinking";
 

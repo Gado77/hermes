@@ -51,7 +51,7 @@ $vinextJob = Start-Job -ScriptBlock {
     param($dir)
     Set-Location $dir
     $env:WRANGLER_LOG_PATH = ".wrangler\wrangler.log"
-    & node ".\node_modules\vinext\dist\cli.js" dev --port 3000 --strictPort
+    & node ".\node_modules\vinext\dist\cli.js" dev --port 3000 --strictPort --host 127.0.0.1
 } -ArgumentList "$PSScriptRoot\.."
 
 # Wait briefly for Vinext to bind a port (usually 3000 or 3001)
