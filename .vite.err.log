@@ -1,0 +1,7 @@
+[31merror when starting dev server:
+Error: write EOF
+    at WriteWrap.onWriteComplete [as oncomplete] (node:internal/stream_base_commons:87:19) {
+  errno: -4095,
+  code: 'EOF',
+  syscall: 'write'
+}[39m

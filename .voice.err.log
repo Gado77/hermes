@@ -1,0 +1,18 @@
+Error handling request from 127.0.0.1
+Traceback (most recent call last):
+  File "C:\Users\itach\AppData\Local\hermes\hermes-agent\venv\Lib\site-packages\aiohttp\web_protocol.py", line 575, in _handle_request
+    resp = await request_handler(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\itach\AppData\Local\hermes\hermes-agent\venv\Lib\site-packages\aiohttp\web_app.py", line 559, in _handle
+    return await handler(request)
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\itach\Documents\arkan-vault\web\scripts\hermes-voice-server.py", line 44, in synthesize
+    payload = await request.json()
+              ^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\itach\AppData\Local\hermes\hermes-agent\venv\Lib\site-packages\aiohttp\web_request.py", line 719, in json
+    body = await self.text()
+           ^^^^^^^^^^^^^^^^^
+  File "C:\Users\itach\AppData\Local\hermes\hermes-agent\venv\Lib\site-packages\aiohttp\web_request.py", line 715, in text
+    return bytes_body.decode(encoding)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe1 in position 11: invalid continuation byte
