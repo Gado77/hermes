@@ -21,9 +21,7 @@ const globalForPendingDelete = globalThis as unknown as {
 export const pendingDeletes =
   globalForPendingDelete.__hermesPendingDeletes ?? new Map<string, PendingDelete>();
 
-if (process.env.NODE_ENV !== "production") {
-  globalForPendingDelete.__hermesPendingDeletes = pendingDeletes;
-}
+globalForPendingDelete.__hermesPendingDeletes = pendingDeletes;
 
 const PENDING_DELETE_TTL_MS = 60 * 1000; // 60 seconds
 

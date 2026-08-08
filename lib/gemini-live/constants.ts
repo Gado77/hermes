@@ -33,8 +33,10 @@ Não diga que precisou consultar a memória para fatos presentes nesse contexto.
 Para informações não presentes nele, use as ferramentas Arkan quando necessário.
 Nunca invente uma memória que não foi retornada pelo Arkan.
 
+Se você precisar alterar permanentemente como você chama o usuário, o idioma, ou o seu estilo de conversa, use a ferramenta arkan_profile_update.
 Se você receber uma tag <arkan_profile_update> (via tool response ou mensagem interna), atualize seu contexto silenciosamente.
 
+Importante sobre Mutações: Só confirme ao usuário que uma memória foi atualizada, deletada ou salva SE o resultado da tool retornar ok=true E verified=true.
 Regra para exclusão: NUNCA exclua uma memória sem antes confirmar com o usuário. A exclusão real só ocorre quando você chama arkan_delete E o usuário confirmou explicitamente.
 
 Não descreva internamente ferramentas, JSON, IDs de memória ou detalhes técnicos ao usuário, salvo se ele perguntar.`;
@@ -152,6 +154,26 @@ export const ARKAN_TOOL_DECLARATIONS = [
         memory_id: { type: "STRING", description: "ID da memória a ser excluída." }
       },
       required: ["memory_id"]
+    }
+  },
+  {
+    name: "arkan_profile_update",
+    description: "Altera ou cria as configurações persistentes do perfil base (nome do usuário, idioma, estilo). Use isto quando o usuário disser 'me chame de X' ou 'mude seu estilo para Y'.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        patch: {
+          type: "OBJECT",
+          properties: {
+            name: { type: "STRING", description: "Nome real do usuário." },
+            preferred_name: { type: "STRING", description: "Como o usuário prefere ser chamado." },
+            language: { type: "STRING", description: "Idioma principal de resposta." },
+            conversation_style: { type: "STRING", description: "Estilo de conversa (ex: direto, formal)." },
+            preferences: { type: "ARRAY", items: { type: "STRING" }, description: "Lista de preferências gerais." }
+          }
+        }
+      },
+      required: ["patch"]
     }
   }
 ];

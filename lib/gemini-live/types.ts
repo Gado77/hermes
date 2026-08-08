@@ -102,7 +102,7 @@ export interface FunctionCall {
 export interface FunctionResponse {
   id: string;
   name: string;
-  response: { output: unknown };
+  response: Record<string, unknown>;
 }
 
 export interface ToolCallEvent {

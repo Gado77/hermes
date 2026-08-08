@@ -23,7 +23,8 @@ const TOOL_ALLOWLIST = new Set([
   "arkan_get",
   "arkan_list",
   "arkan_update",
-  "arkan_delete"
+  "arkan_delete",
+  "arkan_profile_update"
 ]);
 const MAX_PAYLOAD_CHARS = 5000;
 const RECALL_LIMIT_MAX = 5;
@@ -79,6 +80,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (name === "arkan_list") return handleList(safeArgs, sessionId);
   if (name === "arkan_update") return handleUpdate(safeArgs, sessionId, req.url);
   if (name === "arkan_delete") return handleDelete(safeArgs, sessionId, req.url);
+  if (name === "arkan_profile_update") return handleProfileUpdate(safeArgs, sessionId, req.url);
 
   return NextResponse.json({ error: "Unknown tool" }, { status: 400 });
 }
@@ -207,14 +209,48 @@ async function handleUpdate(args: Record<string, unknown>, _sessionId: string, r
   const memoryId = args.memory_id;
   if (!isString(memoryId)) return NextResponse.json({ error: "memory_id is required" }, { status: 400 });
 
-  const patch = args.patch as Record<string, any>;
-  if (typeof patch !== "object" || patch === null) return NextResponse.json({ error: "patch is required" }, { status: 400 });
+  const rawPatch = args.patch as Record<string, any>;
+  if (typeof rawPatch !== "object" || rawPatch === null) return NextResponse.json({ error: "patch is required" }, { status: 400 });
+
+  const patch: Record<string, any> = {};
+  if (typeof rawPatch.title === "string") patch.title = rawPatch.title;
+  if (typeof rawPatch.summary === "string") patch.summary = rawPatch.summary;
+  if (typeof rawPatch.content === "string") patch.content = rawPatch.content;
+  if (typeof rawPatch.project === "string") patch.project = rawPatch.project;
+  if (Array.isArray(rawPatch.tags)) patch.tags = rawPatch.tags.filter((t: any) => typeof t === "string");
+
+  if (Object.keys(patch).length === 0) {
+    return NextResponse.json({ error: "empty_patch" }, { status: 400 });
+  }
 
   try {
     await arkanUpdate(memoryId, patch);
+    
+    // VERIFY POST-CONDITION
+    const updated = await arkanGet(memoryId);
+    if (!updated) {
+       return NextResponse.json({ ok: false, verified: false, error: "mutation_not_applied" });
+    }
+
+    let verified = true;
+    if (patch.title !== undefined && patch.title !== updated.title) verified = false;
+    if (patch.summary !== undefined && patch.summary !== updated.summary) verified = false;
+    if (patch.content !== undefined && patch.content !== updated.content) verified = false;
+    if (patch.project !== undefined && patch.project !== updated.project) verified = false;
+    if (patch.tags !== undefined) {
+      const pTags = [...patch.tags].sort();
+      const uTags = [...updated.tags].sort();
+      if (pTags.join(",") !== uTags.join(",")) verified = false;
+    }
+
+    if (!verified) {
+      return NextResponse.json({ ok: false, verified: false, error: "mutation_not_applied" });
+    }
+
     triggerBootstrapRefresh(reqUrl);
     return NextResponse.json({ 
       ok: true,
+      verified: true,
       profileContextChanged: true,
       profileUpdate: { action: "updated", memoryId, patch }
     });
@@ -236,10 +272,29 @@ async function handleDelete(args: Record<string, unknown>, sessionId: string, re
     if (pending.confirmed) {
       try {
         await arkanDelete(memoryId);
+        
+        let check: any;
+        let verificationFailed = false;
+        try {
+          check = await arkanGet(memoryId);
+        } catch (err) {
+          verificationFailed = true;
+        }
+
+        if (verificationFailed) {
+          return NextResponse.json({ ok: false, verified: false, error: "delete_verification_failed" });
+        }
+        
+        if (check !== null) {
+          return NextResponse.json({ ok: false, verified: false, error: "delete_not_applied" });
+        }
+
         removePendingDelete(sessionId);
         triggerBootstrapRefresh(reqUrl);
         return NextResponse.json({ 
           ok: true,
+          verified: true,
+          deleted: true,
           profileContextChanged: true,
           profileUpdate: { action: "deleted", memoryId }
         });
@@ -260,7 +315,7 @@ async function handleDelete(args: Record<string, unknown>, sessionId: string, re
   try {
     const memory = await arkanGet(memoryId);
     if (!memory) {
-      return NextResponse.json({ error: "not_found" });
+      return NextResponse.json({ ok: true, verified: true, deleted: true }); // already deleted
     }
 
     setPendingDelete({
@@ -276,6 +331,81 @@ async function handleDelete(args: Record<string, unknown>, sessionId: string, re
       confirmation_required: true,
       memory_id: memoryId,
       title: memory.title
+    });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });
+  }
+}
+
+// ── arkan_profile_update ──────────────────────────────────────────────────────
+
+async function handleProfileUpdate(args: Record<string, unknown>, _sessionId: string, reqUrl: string): Promise<NextResponse> {
+  const patch = args.patch as Record<string, any> || args;
+  
+  try {
+    const existing = await arkanList({ project: "hermes-profile", tags: ["always-context", "profile", "profile-base"], limit: 10 });
+    const canonicals = existing.filter(m => m.title === "Hermes — Perfil Base do Usuário");
+    
+    if (canonicals.length > 1) {
+      return NextResponse.json({ error: "profile_conflict", count: canonicals.length });
+    }
+
+    const canonical = canonicals[0];
+    let currentData: Record<string, any> = {};
+    
+    if (canonical && canonical.content) {
+      const lines = canonical.content.split('\n');
+      for (const line of lines) {
+        const match = line.match(/^([^:]+):\s*(.*)$/);
+        if (match) {
+          const key = match[1].trim();
+          const val = match[2].trim();
+          if (key === "Nome") currentData.name = val;
+          else if (key === "Como chamar") currentData.preferred_name = val;
+          else if (key === "Idioma") currentData.language = val;
+          else if (key === "Estilo") currentData.conversation_style = val;
+          else if (key === "Preferências") currentData.preferences = val;
+        }
+      }
+    }
+
+    if (patch.name !== undefined) currentData.name = patch.name;
+    if (patch.preferred_name !== undefined) currentData.preferred_name = patch.preferred_name;
+    if (patch.language !== undefined) currentData.language = patch.language;
+    if (patch.conversation_style !== undefined) currentData.conversation_style = patch.conversation_style;
+    if (Array.isArray(patch.preferences)) currentData.preferences = patch.preferences.join(", ");
+    else if (patch.preferences !== undefined) currentData.preferences = patch.preferences;
+
+    const newContent = `# Perfil Base\n\nNome: ${currentData.name || ""}\nComo chamar: ${currentData.preferred_name || ""}\nIdioma: ${currentData.language || "pt-BR"}\nEstilo: ${currentData.conversation_style || "direto"}\nPreferências: ${currentData.preferences || ""}`;
+
+    let finalId = "";
+    if (canonical) {
+      await arkanUpdate(canonical.id, { content: newContent });
+      finalId = canonical.id;
+    } else {
+      const created = await arkanCreate({
+        type: "memory",
+        title: "Hermes — Perfil Base do Usuário",
+        project: "hermes-profile",
+        tags: ["always-context", "profile", "profile-base"],
+        content: newContent
+      }, 2000);
+      if (!created.id) throw new Error("memory_unavailable");
+      finalId = created.id;
+    }
+
+    // VERIFY POST-CONDITION
+    const verifiedMem = await arkanGet(finalId);
+    if (!verifiedMem || verifiedMem.content !== newContent || verifiedMem.project !== "hermes-profile") {
+      return NextResponse.json({ ok: false, verified: false, error: "mutation_not_applied" });
+    }
+
+    triggerBootstrapRefresh(reqUrl);
+    return NextResponse.json({ 
+      ok: true, 
+      verified: true,
+      profileContextChanged: true,
+      profile: patch
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });

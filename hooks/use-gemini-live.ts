@@ -130,7 +130,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const [captureActive, setCaptureActive] = useState(false);
   
   const [bootstrapMetrics, setBootstrapMetrics] = useState<{ source: string, count: number, chars: number, ageMs: number } | null>(null);
-  const pendingDeleteRef = useRef<{ memoryId: string, confirmed: boolean, expiresAt: number } | null>(null);
+  const pendingDeleteRef = useRef<{ memoryId: string, state: "awaiting_user_confirmation" | "confirmed" } | null>(null);
 
   // ── Refs (mutable, no re-render) ───────────────────────────────────────────
 
@@ -516,12 +516,9 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       }
       // turnComplete
       if (serverContent.turnComplete) {
-        const recentInput = inputTranscriptRef.current.slice(-200);
-        
-        if (pendingDeleteRef.current && Date.now() <= pendingDeleteRef.current.expiresAt) {
-           const transcriptLower = recentInput.toLowerCase();
-           const isRejection = /(não|deixa|cancela|não apaga|melhor não)/i.test(transcriptLower);
-           const isConfirmation = /(sim|pode apagar|confirmo|pode deletar|sim, essa mesmo)/i.test(transcriptLower);
+        if (pendingDeleteRef.current && pendingDeleteRef.current.state === "awaiting_user_confirmation") {
+           const transcriptLower = inputTranscriptRef.current.toLowerCase();
+           const isRejection = /(não|deixa|cancela|não apaga|melhor não|sim, mas não apaga)/i.test(transcriptLower);
            
            if (isRejection) {
              void fetch("/api/live-tools/confirm-delete", {
@@ -530,13 +527,19 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
                body: JSON.stringify({ sessionId: sessionRef.current?.sessionId, confirmed: false })
              });
              pendingDeleteRef.current = null;
-           } else if (isConfirmation) {
-             void fetch("/api/live-tools/confirm-delete", {
-               method: "POST",
-               headers: { "content-type": "application/json" },
-               body: JSON.stringify({ sessionId: sessionRef.current?.sessionId, confirmed: true })
-             });
-             pendingDeleteRef.current.confirmed = true;
+           } else {
+             const isConfirmation = /(sim|pode apagar|confirmo|pode deletar|sim, essa mesmo|sim, pode apagar|apaga)/i.test(transcriptLower);
+             if (isConfirmation) {
+               void fetch("/api/live-tools/confirm-delete", {
+                 method: "POST",
+                 headers: { "content-type": "application/json" },
+                 body: JSON.stringify({ sessionId: sessionRef.current?.sessionId, confirmed: true })
+               }).then(res => {
+                 if (res.ok && pendingDeleteRef.current) {
+                   pendingDeleteRef.current.state = "confirmed";
+                 }
+               });
+             }
            }
         }
 
@@ -566,6 +569,13 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     let memCount = 0;
 
     for (const fc of functionCalls) {
+      if (fc.name === "arkan_delete" && pendingDeleteRef.current && pendingDeleteRef.current.memoryId === (fc.args as any)?.memory_id) {
+         if (pendingDeleteRef.current.state === "awaiting_user_confirmation") {
+           functionResponses.push({ id: fc.id, name: fc.name, response: { error: "confirmation_pending" } as Record<string, unknown> });
+           continue;
+         }
+      }
+
       mark("tool_backend_started");
       let output: unknown;
       try {
@@ -588,7 +598,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
           if (Array.isArray(data.results)) memCount += data.results.length;
           
           if (data.confirmation_required) {
-            pendingDeleteRef.current = { memoryId: data.memory_id, confirmed: false, expiresAt: Date.now() + 60000 };
+            pendingDeleteRef.current = { memoryId: data.memory_id, state: "awaiting_user_confirmation" };
           } else if (data.ok && data.profileUpdate?.action === "deleted") {
             pendingDeleteRef.current = null;
           }
@@ -601,7 +611,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       functionResponses.push({
         id: fc.id,        // MUST match the received id exactly
         name: fc.name,
-        response: { output },
+        response: (output && typeof output === "object") ? (output as Record<string, unknown>) : ({ output } as Record<string, unknown>),
       });
     }
 
