@@ -4,20 +4,27 @@
  * POST /api/live-tools/execute
  *
  * Secure tool bridge between Gemini Live function calls and the Arkan Vault API.
- *
- * Security model:
- *  - Closed allowlist: only arkan_recall and arkan_remember accepted.
- *  - All arguments validated server-side before forwarding.
- *  - type="memory" always forced for arkan_remember (client cannot override).
- *  - AbortController timeout: 1000ms.
- *  - If Arkan is offline → 200 with { error: "memory_unavailable" }.
- *    The Live session MUST NOT crash because Arkan is down.
- *  - API key/token never returned to client.
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { 
+  arkanSearch, 
+  arkanCreate, 
+  arkanGet, 
+  arkanList, 
+  arkanUpdate, 
+  arkanDelete 
+} from "@/lib/arkan-client";
+import { getPendingDelete, setPendingDelete, removePendingDelete } from "@/lib/pending-delete-store";
 
-const TOOL_ALLOWLIST = new Set(["arkan_recall", "arkan_remember"]);
+const TOOL_ALLOWLIST = new Set([
+  "arkan_recall", 
+  "arkan_remember",
+  "arkan_get",
+  "arkan_list",
+  "arkan_update",
+  "arkan_delete"
+]);
 const MAX_PAYLOAD_CHARS = 5000;
 const RECALL_LIMIT_MAX = 5;
 const RECALL_LIMIT_DEFAULT = 4;
@@ -31,6 +38,12 @@ function isString(v: unknown): v is string {
 
 function isUUID(v: unknown): v is string {
   return typeof v === "string" && /^[0-9a-f-]{8,}$/i.test(v);
+}
+
+function triggerBootstrapRefresh(reqUrl: string) {
+  // Fire and forget refresh to update the global cache
+  const url = new URL("/api/live-session/bootstrap/refresh", reqUrl);
+  fetch(url.toString(), { method: "POST" }).catch(() => {});
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────────
@@ -61,12 +74,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const safeArgs = args as Record<string, unknown>;
 
   if (name === "arkan_recall") return handleRecall(safeArgs, sessionId);
-  if (name === "arkan_remember") return handleRemember(safeArgs, sessionId);
+  if (name === "arkan_remember") return handleRemember(safeArgs, sessionId, req.url);
+  if (name === "arkan_get") return handleGet(safeArgs, sessionId);
+  if (name === "arkan_list") return handleList(safeArgs, sessionId);
+  if (name === "arkan_update") return handleUpdate(safeArgs, sessionId, req.url);
+  if (name === "arkan_delete") return handleDelete(safeArgs, sessionId, req.url);
 
   return NextResponse.json({ error: "Unknown tool" }, { status: 400 });
 }
-
-import { arkanSearch, arkanCreate } from "@/lib/arkan-client";
 
 // ── arkan_recall ──────────────────────────────────────────────────────────────
 
@@ -83,25 +98,30 @@ async function handleRecall(
   try {
     const results = await arkanSearch(query, limit);
 
-    // Enforce combined payload limit.
     let combined = JSON.stringify(results);
     if (combined.length > MAX_PAYLOAD_CHARS) {
-      // Drop results until within limit (keep most relevant first).
       while (results.length > 1 && combined.length > MAX_PAYLOAD_CHARS) {
         results.pop();
         combined = JSON.stringify(results);
       }
-      // Truncate last result's excerpt if still over.
       if (combined.length > MAX_PAYLOAD_CHARS && results.length > 0) {
         const last = results[results.length - 1];
         const excess = combined.length - MAX_PAYLOAD_CHARS;
-        last.excerpt = last.excerpt.slice(0, Math.max(0, last.excerpt.length - excess));
+        last.content = last.content.slice(0, Math.max(0, last.content.length - excess));
       }
     }
 
-    return NextResponse.json({ results });
-  } catch (err: unknown) {
-    return NextResponse.json({ error: "memory_unavailable" });
+    return NextResponse.json({ ok: true, count: results.length, results });
+  } catch (err: any) {
+    if (err.name === "ArkanClientError") {
+      return NextResponse.json({ 
+        error: "memory_unavailable", 
+        errorType: err.errorType, 
+        status: err.httpStatus || 502, 
+        elapsedMs: err.elapsedMs || 0 
+      }, { status: 502 });
+    }
+    return NextResponse.json({ error: "memory_unavailable" }, { status: 502 });
   }
 }
 
@@ -110,6 +130,7 @@ async function handleRecall(
 async function handleRemember(
   args: Record<string, unknown>,
   sessionId: string,
+  reqUrl: string
 ): Promise<NextResponse> {
   const title = args.title;
   const content = args.content;
@@ -123,7 +144,7 @@ async function handleRemember(
     : [];
 
   const arkanBody = {
-    type: "memory",   // always force type=memory, never trust client
+    type: "memory",
     title,
     content,
     ...(project ? { project } : {}),
@@ -136,10 +157,127 @@ async function handleRemember(
   };
 
   try {
-    // arkan_remember uses 1500ms timeout
     const result = await arkanCreate(arkanBody, 1500);
-    return NextResponse.json({ id: result.id, saved: true });
+    triggerBootstrapRefresh(reqUrl);
+    return NextResponse.json({ 
+      id: result.id, 
+      saved: true,
+      profileContextChanged: true,
+      profileUpdate: { action: "created", title, project, tags } 
+    });
   } catch (err: unknown) {
     return NextResponse.json({ error: "memory_unavailable" });
+  }
+}
+
+// ── arkan_get ─────────────────────────────────────────────────────────────────
+
+async function handleGet(args: Record<string, unknown>, _sessionId: string): Promise<NextResponse> {
+  const memoryId = args.memory_id;
+  if (!isString(memoryId)) return NextResponse.json({ error: "memory_id is required" }, { status: 400 });
+
+  try {
+    const result = await arkanGet(memoryId);
+    if (!result) return NextResponse.json({ error: "not_found" });
+    return NextResponse.json({ ok: true, memory: result });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });
+  }
+}
+
+// ── arkan_list ────────────────────────────────────────────────────────────────
+
+async function handleList(args: Record<string, unknown>, _sessionId: string): Promise<NextResponse> {
+  const project = typeof args.project === "string" ? args.project : undefined;
+  const type = typeof args.type === "string" ? args.type : undefined;
+  const tags = Array.isArray(args.tags) ? (args.tags as string[]) : undefined;
+  const limit = typeof args.limit === "number" ? args.limit : 20;
+
+  try {
+    const results = await arkanList({ project, type, tags, limit });
+    return NextResponse.json({ ok: true, count: results.length, results });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });
+  }
+}
+
+// ── arkan_update ──────────────────────────────────────────────────────────────
+
+async function handleUpdate(args: Record<string, unknown>, _sessionId: string, reqUrl: string): Promise<NextResponse> {
+  const memoryId = args.memory_id;
+  if (!isString(memoryId)) return NextResponse.json({ error: "memory_id is required" }, { status: 400 });
+
+  const patch = args.patch as Record<string, any>;
+  if (typeof patch !== "object" || patch === null) return NextResponse.json({ error: "patch is required" }, { status: 400 });
+
+  try {
+    await arkanUpdate(memoryId, patch);
+    triggerBootstrapRefresh(reqUrl);
+    return NextResponse.json({ 
+      ok: true,
+      profileContextChanged: true,
+      profileUpdate: { action: "updated", memoryId, patch }
+    });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });
+  }
+}
+
+// ── arkan_delete ──────────────────────────────────────────────────────────────
+
+async function handleDelete(args: Record<string, unknown>, sessionId: string, reqUrl: string): Promise<NextResponse> {
+  const memoryId = args.memory_id;
+  if (!isString(memoryId)) return NextResponse.json({ error: "memory_id is required" }, { status: 400 });
+
+  const pending = getPendingDelete(sessionId);
+
+  // If a pending delete matches this memory and is confirmed, perform real delete
+  if (pending && pending.memoryId === memoryId) {
+    if (pending.confirmed) {
+      try {
+        await arkanDelete(memoryId);
+        removePendingDelete(sessionId);
+        triggerBootstrapRefresh(reqUrl);
+        return NextResponse.json({ 
+          ok: true,
+          profileContextChanged: true,
+          profileUpdate: { action: "deleted", memoryId }
+        });
+      } catch (err: any) {
+        return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });
+      }
+    }
+    // If it exists but is not confirmed yet, just ask again
+    return NextResponse.json({
+      ok: false,
+      confirmation_required: true,
+      memory_id: memoryId,
+      title: pending.title
+    });
+  }
+
+  // Otherwise, it's a new delete request. Fetch memory to get title.
+  try {
+    const memory = await arkanGet(memoryId);
+    if (!memory) {
+      return NextResponse.json({ error: "not_found" });
+    }
+
+    setPendingDelete({
+      sessionId,
+      memoryId,
+      title: memory.title,
+      requestedAt: Date.now(),
+      confirmed: false
+    });
+
+    return NextResponse.json({
+      ok: false,
+      confirmation_required: true,
+      memory_id: memoryId,
+      title: memory.title
+    });
+  } catch (err: any) {
+    return NextResponse.json({ error: err.message || "memory_unavailable" }, { status: 502 });
   }
 }

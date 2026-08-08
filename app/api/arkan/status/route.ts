@@ -6,9 +6,9 @@
  */
 
 import { NextResponse } from "next/server";
-import { arkanHealth } from "@/lib/arkan-client";
+import { arkanGetStatus } from "@/lib/arkan-client";
 
 export async function GET() {
-  const isOnline = await arkanHealth();
-  return NextResponse.json({ arkanOnline: isOnline });
+  const status = await arkanGetStatus();
+  return NextResponse.json(status);
 }

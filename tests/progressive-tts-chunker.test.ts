@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ProgressiveTTSChunker, normalizeForTts } from "../lib/progressive-tts-chunker.ts";
+import { ProgressiveTTSChunker, normalizeForTts } from "../lib/progressive-tts-chunker";
 
 function chunksFor(text: string, deltaSize = 3) {
   const chunker = new ProgressiveTTSChunker();

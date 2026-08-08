@@ -33,6 +33,12 @@ class AudioCaptureEngine {
   private postWakeFrames = 0;
   private maxPostWakeFrames = 0;
 
+  // Diagnostics
+  public captureGeneration = 0;
+  public mediaStreamId = "";
+  public audioContextGeneration = 0;
+  public workletGeneration = 0;
+
   private constructor() {}
 
   public static getInstance(): AudioCaptureEngine {
@@ -56,6 +62,8 @@ class AudioCaptureEngine {
       });
 
       this.audioCtx = new AudioContext();
+      this.audioContextGeneration = Date.now();
+      
       if (this.audioCtx.state === "suspended") {
         await this.audioCtx.resume();
       }
@@ -64,6 +72,10 @@ class AudioCaptureEngine {
 
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.workletNode = new AudioWorkletNode(this.audioCtx, "pcm-capture");
+      this.workletGeneration = Date.now();
+      
+      this.mediaStreamId = this.stream.id;
+      this.captureGeneration++;
       source.connect(this.workletNode);
       this.workletNode.connect(this.audioCtx.destination);
 
@@ -133,6 +145,16 @@ class AudioCaptureEngine {
     }
   }
 
+  public getDiagnostics() {
+    return {
+      captureGeneration: this.captureGeneration,
+      mediaStreamId: this.mediaStreamId,
+      audioContextGeneration: this.audioContextGeneration,
+      workletGeneration: this.workletGeneration,
+      ready: this.ready
+    };
+  }
+
   /**
    * Add a destination identifier to keep the mic alive.
    */
@@ -184,8 +206,8 @@ class AudioCaptureEngine {
    */
   public getTransitionBuffer(): ArrayBuffer[] {
     const buffers: ArrayBuffer[] = [];
-    for (const snap of this.preRollSnap) buffers.push(snap.buffer);
-    for (const pw of this.postWakeBuffer) buffers.push(pw.buffer);
+    for (const snap of this.preRollSnap) buffers.push(snap.buffer as ArrayBuffer);
+    for (const pw of this.postWakeBuffer) buffers.push(pw.buffer as ArrayBuffer);
     return buffers;
   }
 
@@ -248,20 +270,28 @@ class AudioCaptureEngine {
    * Completely shuts down the microphone and context. Must be called explicitly now.
    */
   public shutdown() {
-    this.workletNode?.disconnect();
+    this.activeDestinations.clear();
+    if (this.stream) {
+      this.stream.getTracks().forEach((track) => track.stop());
+      this.stream = null;
+    }
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
     this.workletNode = null;
-
-    this.analyser?.disconnect();
     this.analyser = null;
-
-    this.audioCtx?.close().catch(() => {});
-    this.audioCtx = null;
-
-    this.stream?.getTracks().forEach((t) => t.stop());
-    this.stream = null;
-    
+    this.pcmCallbacks.clear();
     this.pcmProduced = false;
     this.ready = false;
+    this.ringBuffer = null;
+    this.cancelTransition();
+    
+    // Reset diagnostics
+    this.captureGeneration = 0;
+    this.mediaStreamId = "";
+    this.audioContextGeneration = 0;
+    this.workletGeneration = 0;
   }
 }
 

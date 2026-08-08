@@ -82,8 +82,80 @@ async function geminiLiveToken() {
 
 
 const root = new URL("../dist/client/", import.meta.url).pathname.replace(/^\/(.:)/, "$1");
-const upstreamPort = Number(process.env.HERMES_UI_UPSTREAM_PORT || 4173);
+
+async function findUpstreamPort() {
+  if (process.env.HERMES_UI_UPSTREAM_PORT) {
+    return Number(process.env.HERMES_UI_UPSTREAM_PORT);
+  }
+  // Autodiscovery fallback (3000, then 3001)
+  for (const p of [3000, 3001]) {
+    try {
+      const isHealthy = await new Promise((resolve) => {
+        const req = request({ hostname: "127.0.0.1", port: p, path: "/api/live-tools/health", method: "GET" }, (res) => {
+          if (res.statusCode !== 200) return resolve(false);
+          let raw = "";
+          res.on("data", (c) => { raw += c; });
+          res.on("end", () => {
+             try {
+                const data = JSON.parse(raw);
+                resolve(data.service === "hermes-live-tools");
+             } catch {
+                resolve(false);
+             }
+          });
+        });
+        req.on("error", () => resolve(false));
+        req.end();
+      });
+      if (isHealthy) return p;
+    } catch {
+      continue;
+    }
+  }
+  return 4173; // Default fallback
+}
+
+const upstreamPort = await findUpstreamPort();
 const port = Number(process.env.PORT || 4174);
+
+const arkanUrl = readEnvLocal("ARKAN_VAULT_URL") || "http://127.0.0.1:8765";
+const isRemote = arkanUrl !== "http://127.0.0.1:8765";
+const arkanMode = arkanUrl.includes("tailnet") || arkanUrl.includes("ts.net") 
+  ? "tailscale-serve" 
+  : (isRemote ? "remote" : "local-fallback");
+
+let arkanHealth = "ERROR";
+let arkanContract = "incompatible";
+let arkanLatency = 0;
+
+try {
+  const start = performance.now();
+  const res = await fetch(`${arkanUrl.replace(/\/+$/, "")}/openapi.json`, { signal: AbortSignal.timeout(3000) });
+  arkanLatency = Math.round(performance.now() - start);
+  
+  if (res.ok) {
+    arkanHealth = "OK";
+    const data = await res.json();
+    const paths = data?.paths || {};
+    if (paths["/api/v1/memories/search"] && paths["/api/v1/memories"]) {
+      arkanContract = "compatible";
+    }
+  }
+} catch {
+  // Arkan is offline
+}
+
+console.log("\n[Hermes Network Topology]");
+console.log(`UI Proxy       : ${port}`);
+console.log(`Vinext         : ${upstreamPort}`);
+console.log(`Wake daemon    : ${process.env.WAKE_PORT || 8766}`);
+console.log("");
+console.log(`Arkan endpoint : ${arkanUrl}`);
+console.log(`Arkan mode     : ${arkanMode}`);
+console.log(`Arkan health   : ${arkanHealth}`);
+console.log(`Arkan contract : ${arkanContract}`);
+console.log(`Arkan latency  : ${arkanLatency} ms`);
+console.log(`Gemini tools   : /api/live-tools/execute → :${upstreamPort}\n`);
 const hermesHome = process.env.HERMES_HOME || (process.platform === "win32"
   ? join(process.env.LOCALAPPDATA || homedir(), "hermes")
   : join(homedir(), ".hermes"));

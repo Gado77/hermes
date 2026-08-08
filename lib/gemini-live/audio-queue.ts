@@ -12,6 +12,7 @@ export class AudioPlaybackQueue {
   private scheduledTime = 0;
   private generation = 0;
   private activeSources: AudioBufferSourceNode[] = [];
+  public onIdle: (() => void) | null = null;
 
   constructor() {
     this.ctx = new AudioContext({ sampleRate: OUTPUT_SAMPLE_RATE });
@@ -54,6 +55,9 @@ export class AudioPlaybackQueue {
     this.activeSources.push(source);
     source.addEventListener("ended", () => {
       this.activeSources = this.activeSources.filter((s) => s !== source);
+      if (this.activeSources.length === 0 && this.onIdle) {
+        this.onIdle();
+      }
     });
   }
 

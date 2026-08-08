@@ -16,9 +16,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AudioPlaybackQueue, arrayBufferToBase64 } from "../lib/gemini-live/audio-queue";
 import {
-  ARKAN_TOOL_DECLARATIONS,
-  CMD_SHUTDOWN,
+  LIVE_TOOL_DECLARATIONS,
+  CMD_SLEEP,
   CMD_STOP,
+  CMD_MIC_OFF,
+  CMD_HARD_MIC_OFF,
+  CMD_END_NATURAL,
   GEMINI_LIVE_WS,
   HERMES_SYSTEM_INSTRUCTION,
 } from "../lib/gemini-live/constants";
@@ -33,6 +36,8 @@ import type {
   TurnMetrics,
   UseGeminiLiveOptions,
 } from "../lib/gemini-live/types";
+
+const VOICE_IDLE_TIMEOUT_MS = 10000;
 
 // ─── Public API surface ───────────────────────────────────────────────────────
 
@@ -71,6 +76,8 @@ export interface GeminiLiveState {
   wakePythonFramesProcessed: number;
   wakeCount: number;
   captureActive: boolean;
+  diagnosticIds: Record<string, string | number | boolean>;
+  bootstrapMetrics: { source: string, count: number, chars: number, ageMs: number } | null;
 }
 
 export interface GeminiLiveActions {
@@ -121,6 +128,9 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
   const [wakePythonFramesProcessed, setWakePythonFramesProcessed] = useState(0);
   const [wakeCount, setWakeCount] = useState(0);
   const [captureActive, setCaptureActive] = useState(false);
+  
+  const [bootstrapMetrics, setBootstrapMetrics] = useState<{ source: string, count: number, chars: number, ageMs: number } | null>(null);
+  const pendingDeleteRef = useRef<{ memoryId: string, confirmed: boolean, expiresAt: number } | null>(null);
 
   // ── Refs (mutable, no re-render) ───────────────────────────────────────────
 
@@ -182,15 +192,15 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       window.clearTimeout(idleTimeoutRef.current);
       idleTimeoutRef.current = null;
     }
-    // Only arm if we are in a live session (setup complete)
-    if (stateRef.current !== "sleeping" && stateRef.current !== "error") {
+    // Only arm if we are in a live session and perfectly idle
+    if (stateRef.current === "ready") {
       idleTimeoutRef.current = window.setTimeout(() => {
         // Disconnect gently and let it fall back to sleeping
-        if (stateRef.current !== "sleeping") {
-          console.log("[GeminiLive] 45s idle timeout reached. Disconnecting session.");
+        if (stateRef.current === "ready") {
+          console.log(`[GeminiLive] ${VOICE_IDLE_TIMEOUT_MS}ms idle timeout reached. Disconnecting session.`);
           void disconnect();
         }
-      }, 45000);
+      }, VOICE_IDLE_TIMEOUT_MS);
     }
   }, []);
 
@@ -200,6 +210,18 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
       if (idleTimeoutRef.current) window.clearTimeout(idleTimeoutRef.current);
     };
   }, []);
+
+  // Automatically arm the idle timeout when the session becomes completely idle
+  useEffect(() => {
+    if (state === "ready") {
+      resetIdleTimeout();
+    } else {
+      if (idleTimeoutRef.current) {
+        window.clearTimeout(idleTimeoutRef.current);
+        idleTimeoutRef.current = null;
+      }
+    }
+  }, [state, resetIdleTimeout]);
 
   // ── Session timer ──────────────────────────────────────────────────────────
 
@@ -243,6 +265,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     logicalSession: LogicalSession,
     queue: AudioPlaybackQueue,
     isReconnect = false,
+    bootstrapText = "",
   ): Promise<void> {
     // 1. Fresh ephemeral token for every WebSocket connection (uses: 1).
     let accessToken: string;
@@ -289,8 +312,8 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
             },
             thinkingConfig: { thinkingBudget: 0 },
           },
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          ...(enableTools ? { tools: [ARKAN_TOOL_DECLARATIONS] } : {}),
+          systemInstruction: { parts: [{ text: systemInstruction + (bootstrapText ? "\n\n" + bootstrapText : "") }] },
+          ...(enableTools ? { tools: [LIVE_TOOL_DECLARATIONS] } : {}),
           realtimeInputConfig: {
             automaticActivityDetection: {
               disabled: false,
@@ -305,6 +328,20 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
             : {},
         },
       };
+      if (enableTools && setupMsg.setup && (setupMsg.setup as any).tools) {
+        const t = (setupMsg.setup as any).tools;
+        if (!Array.isArray(t) || t.length < 1) {
+          console.error("Invalid tools array");
+        } else if (!Array.isArray(t[0].functionDeclarations)) {
+          console.error("Invalid functionDeclarations array");
+        } else if (t[0].name) {
+          console.error("tools[0] cannot have a name property directly!");
+        } else {
+          console.log("Gemini tools wrapper: valid");
+          console.log("Function declarations:", t[0].functionDeclarations.length);
+          console.log("Names:", t[0].functionDeclarations.map((fd: any) => fd.name).join(", "));
+        }
+      }
       ws.send(JSON.stringify(setupMsg));
     };
 
@@ -452,8 +489,12 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
           inputTranscriptRef.current += text;
           mark("speech_end_detected");
 
-          if (CMD_SHUTDOWN.test(text)) {
+          if (CMD_SLEEP.test(text) || CMD_END_NATURAL.test(text)) {
             void disconnect();
+            return;
+          }
+          if (CMD_MIC_OFF.test(text) || CMD_HARD_MIC_OFF.test(text)) {
+            stopMic();
             return;
           }
           if (CMD_STOP.test(text)) {
@@ -473,9 +514,32 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
           outputTranscriptRef.current += text;
         }
       }
-
       // turnComplete
       if (serverContent.turnComplete) {
+        const recentInput = inputTranscriptRef.current.slice(-200);
+        
+        if (pendingDeleteRef.current && Date.now() <= pendingDeleteRef.current.expiresAt) {
+           const transcriptLower = recentInput.toLowerCase();
+           const isRejection = /(não|deixa|cancela|não apaga|melhor não)/i.test(transcriptLower);
+           const isConfirmation = /(sim|pode apagar|confirmo|pode deletar|sim, essa mesmo)/i.test(transcriptLower);
+           
+           if (isRejection) {
+             void fetch("/api/live-tools/confirm-delete", {
+               method: "POST",
+               headers: { "content-type": "application/json" },
+               body: JSON.stringify({ sessionId: sessionRef.current?.sessionId, confirmed: false })
+             });
+             pendingDeleteRef.current = null;
+           } else if (isConfirmation) {
+             void fetch("/api/live-tools/confirm-delete", {
+               method: "POST",
+               headers: { "content-type": "application/json" },
+               body: JSON.stringify({ sessionId: sessionRef.current?.sessionId, confirmed: true })
+             });
+             pendingDeleteRef.current.confirmed = true;
+           }
+        }
+
         mark("turn_complete");
         finalizeTurnMetrics();
         setStateAndRef("ready");
@@ -522,6 +586,12 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
         } else {
           output = data;
           if (Array.isArray(data.results)) memCount += data.results.length;
+          
+          if (data.confirmation_required) {
+            pendingDeleteRef.current = { memoryId: data.memory_id, confirmed: false, expiresAt: Date.now() + 60000 };
+          } else if (data.ok && data.profileUpdate?.action === "deleted") {
+            pendingDeleteRef.current = null;
+          }
         }
       } catch {
         mark("tool_backend_finished");
@@ -695,6 +765,22 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
 
   const connect = useCallback(async () => {
     if (stateRef.current !== "sleeping" && stateRef.current !== "error") return;
+    
+    let bootstrapText = "";
+    try {
+      const bRes = await fetch("/api/live-session/bootstrap");
+      const bData = await bRes.json();
+      bootstrapText = bData.text || "";
+      setBootstrapMetrics({
+        source: bData.source || "unavailable",
+        count: bData.count || 0,
+        chars: bData.chars || 0,
+        ageMs: Date.now() - (bData.loadedAt || Date.now())
+      });
+    } catch(err) {
+      console.error("[GeminiLive] Bootstrap failed", err);
+    }
+
     activationSourceRef.current = "manual";
     setStateAndRef("connecting");
     setLastError("");
@@ -725,7 +811,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     audioQueueRef.current = queue;
 
     try {
-      await openConnection(logicalSession, queue);
+      await openConnection(logicalSession, queue, false, bootstrapText);
     } catch (err) {
       setLastError(err instanceof Error ? err.message : "Falha ao conectar");
       setStateAndRef("error");
@@ -772,11 +858,26 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     audioCaptureEngine.beginWakeTransition({ preRollMs: 350, maxPostWakeMs: 10000 });
     
     setStateAndRef("connecting");
-    mark("gemini_connect_started");
+    mark("session_connect_started");
     
+    let bootstrapText = "";
+    try {
+      const bRes = await fetch("/api/live-session/bootstrap");
+      const bData = await bRes.json();
+      bootstrapText = bData.text || "";
+      setBootstrapMetrics({
+        source: bData.source || "unavailable",
+        count: bData.count || 0,
+        chars: bData.chars || 0,
+        ageMs: Date.now() - (bData.loadedAt || Date.now())
+      });
+    } catch(err) {
+      console.error("[GeminiLive] Bootstrap failed", err);
+    }
+
     setLastError("");
     setWsCloseCode(null);
-    metricsRef.current = { wake_detected_at: metricsRef.current.wake_detected_at, gemini_connect_started: metricsRef.current.gemini_connect_started };
+    metricsRef.current = { wake_detected_at: metricsRef.current.wake_detected_at, session_connect_started: metricsRef.current.session_connect_started };
     setMetrics({});
     inputTranscriptRef.current = "";
     outputTranscriptRef.current = "";
@@ -801,7 +902,7 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     audioQueueRef.current = queue;
 
     try {
-      await openConnection(logicalSession, queue);
+      await openConnection(logicalSession, queue, false, bootstrapText);
       // Wait for setupComplete (handled in handleWsMessage)
     } catch (err) {
       setLastError(err instanceof Error ? err.message : "Falha ao conectar Gemini via Wake");
@@ -1041,6 +1142,8 @@ export function useGeminiLive(options: UseGeminiLiveOptions = {}): UseGeminiLive
     wakePythonFramesProcessed,
     wakeCount,
     captureActive,
+    diagnosticIds: audioCaptureEngine.getDiagnostics(),
+    bootstrapMetrics,
     connect,
     disconnect,
     toggleMic,

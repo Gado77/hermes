@@ -7,7 +7,7 @@ import test from "node:test";
 // ── Token Endpoint ─────────────────────────────────────────────────────────
 
 test("token endpoint: rejects GET requests", async () => {
-  const { GET } = await import("../app/api/gemini-live/token/route.ts");
+  const { GET } = await import("../app/api/gemini-live/token/route");
   const response = await GET();
   assert.equal(response.status, 405);
   const body = await response.json() as Record<string, string>;
@@ -22,7 +22,7 @@ test("token endpoint: returns 503 when GEMINI_API_KEY is missing", async () => {
   // Re-import to get fresh module with no key set.
   // Since module is cached, we test the guard path by calling the
   // exported handler with the key absent at module load time.
-  const { POST } = await import("../app/api/gemini-live/token/route.ts");
+  const { POST } = await import("../app/api/gemini-live/token/route");
   // Simulate a same-origin request from localhost.
   const req = new Request("http://localhost/api/gemini-live/token", {
     method: "POST",
@@ -54,7 +54,7 @@ test("token endpoint: response never contains 'key' or permanent credentials", a
   // Confirm 'Cache-Control: no-store' header is set.
   assert.match(src, /no-store/);
   // Confirm the key is only used in the server-side fetch URL.
-  assert.match(src, /GEMINI_API_KEY.*ephemeralTokens/s);
+  assert.match(src, /GEMINI_API_KEY[\s\S]*ephemeralTokens/);
 });
 
 test("token endpoint: token is restricted to AUDIO response modality", async () => {
@@ -62,7 +62,7 @@ test("token endpoint: token is restricted to AUDIO response modality", async () 
   const { fileURLToPath } = await import("node:url");
   const path = fileURLToPath(new URL("../app/api/gemini-live/token/route.ts", import.meta.url));
   const src = await readFile(path, "utf8");
-  assert.match(src, /responseModalities.*AUDIO/s);
+  assert.match(src, /responseModalities[\s\S]*AUDIO/);
 });
 
 test("token endpoint: token is restricted to uses=1", async () => {
@@ -288,27 +288,27 @@ test("vad: setup is sent only once (no mid-session VAD update)", async () => {
 // ── Tool Declarations ──────────────────────────────────────────────────────
 
 test("tool declarations: arkan_recall is declared in ARKAN_TOOL_DECLARATIONS", async () => {
-  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants.ts");
-  const names = ARKAN_TOOL_DECLARATIONS.functionDeclarations.map((fd) => fd.name);
+  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants");
+  const names = ARKAN_TOOL_DECLARATIONS.map((fd: any) => fd.name);
   assert.ok(names.includes("arkan_recall"), "arkan_recall must be declared");
 });
 
 test("tool declarations: arkan_remember is declared in ARKAN_TOOL_DECLARATIONS", async () => {
-  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants.ts");
-  const names = ARKAN_TOOL_DECLARATIONS.functionDeclarations.map((fd) => fd.name);
+  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants");
+  const names = ARKAN_TOOL_DECLARATIONS.map((fd: any) => fd.name);
   assert.ok(names.includes("arkan_remember"), "arkan_remember must be declared");
 });
 
 test("tool declarations: arkan_recall has 'query' as required parameter", async () => {
-  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants.ts");
-  const recall = ARKAN_TOOL_DECLARATIONS.functionDeclarations.find((fd) => fd.name === "arkan_recall");
+  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants");
+  const recall = ARKAN_TOOL_DECLARATIONS.find((fd: any) => fd.name === "arkan_recall") as any;
   assert.ok(recall, "arkan_recall must exist");
   assert.ok(recall!.parameters.required.includes("query"), "'query' must be required");
 });
 
 test("tool declarations: arkan_remember has 'title' and 'content' as required", async () => {
-  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants.ts");
-  const remember = ARKAN_TOOL_DECLARATIONS.functionDeclarations.find((fd) => fd.name === "arkan_remember");
+  const { ARKAN_TOOL_DECLARATIONS } = await import("../lib/gemini-live/constants");
+  const remember = ARKAN_TOOL_DECLARATIONS.find((fd: any) => fd.name === "arkan_remember") as any;
   assert.ok(remember, "arkan_remember must exist");
   assert.ok(remember!.parameters.required.includes("title"), "'title' must be required");
   assert.ok(remember!.parameters.required.includes("content"), "'content' must be required");
@@ -317,7 +317,7 @@ test("tool declarations: arkan_remember has 'title' and 'content' as required", 
 // ── Tool Bridge Security ────────────────────────────────────────────────────
 
 test("tool bridge: unknown tool name returns 400", async () => {
-  const { POST } = await import("../app/api/live-tools/execute/route.ts");
+  const { POST } = await import("../app/api/live-tools/execute/route");
   const req = new Request("http://localhost/api/live-tools/execute", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -328,20 +328,20 @@ test("tool bridge: unknown tool name returns 400", async () => {
       args: {},
     }),
   });
-  const res = await POST(req);
+  const res = await POST(req as any);
   assert.equal(res.status, 400);
   const body = await res.json() as Record<string, unknown>;
   assert.equal(body.error, "Unknown tool");
 });
 
 test("tool bridge: invalid sessionId returns 400", async () => {
-  const { POST } = await import("../app/api/live-tools/execute/route.ts");
+  const { POST } = await import("../app/api/live-tools/execute/route");
   const req = new Request("http://localhost/api/live-tools/execute", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "not-a-uuid", callId: "fc-1", name: "arkan_recall", args: { query: "test" } }),
   });
-  const res = await POST(req);
+  const res = await POST(req as any);
   assert.equal(res.status, 400);
 });
 
@@ -398,7 +398,7 @@ test("multi tool call: FunctionResponse.id must equal FunctionCall.id", () => {
 // ── Conversation Persistence ────────────────────────────────────────────────
 
 test("persist endpoint: empty session is not saved", async () => {
-  const { POST } = await import("../app/api/live-session/persist/route.ts");
+  const { POST } = await import("../app/api/live-session/persist/route");
   const req = new Request("http://localhost/api/live-session/persist", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -408,7 +408,7 @@ test("persist endpoint: empty session is not saved", async () => {
       outputTranscript: "",
     }),
   });
-  const res = await POST(req);
+  const res = await POST(req as any);
   const body = await res.json() as Record<string, unknown>;
   assert.ok(body.skipped, "empty session must be skipped");
   assert.equal(body.reason, "empty_session");
@@ -423,7 +423,7 @@ test("persist endpoint: saves conversation with type=conversation (source check)
 });
 
 test("persist endpoint: idempotent — duplicate sessionId returns skipped", async () => {
-  const { POST } = await import("../app/api/live-session/persist/route.ts");
+  const { POST } = await import("../app/api/live-session/persist/route");
   const sessionId = "770e8400-e29b-41d4-a716-446655440002";
   const body = JSON.stringify({ sessionId, inputTranscript: "test", outputTranscript: "ok" });
   const makeReq = () => new Request("http://localhost/api/live-session/persist", {
@@ -433,10 +433,10 @@ test("persist endpoint: idempotent — duplicate sessionId returns skipped", asy
   });
 
   // First call — may succeed or fail (Arkan may not be running in test env).
-  await POST(makeReq());
+  await POST(makeReq() as any);
 
   // Second call with same sessionId must be skipped regardless of first outcome.
-  const res2 = await POST(makeReq());
+  const res2 = await POST(makeReq() as any);
   const json2 = await res2.json() as Record<string, unknown>;
   // Either already persisted or failed (Arkan offline in tests) — must NOT be a fresh save attempt.
   // The dedup map should intercept it.

@@ -35,15 +35,16 @@ function p95(values: number[]): number {
 
 const stateColor: Record<SessionState, string> = {
   sleeping:     "#9ba69f",
+  disconnected: "#787774",
   connecting:   "#e8a325",
   ready:        "#42aa78",
   listening:    "#3b9eff",
+  wake_detected: "#3b9eff",
   thinking:     "#818cf8",
   using_memory: "#a855f7",
   speaking:     "#4ade80",
   interrupted:  "#ff775f",
   reconnecting: "#e8a325",
-  offline:      "#4b5563",
   error:        "#ef4444",
 };
 

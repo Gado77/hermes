@@ -11,7 +11,7 @@
  *   using_memory, speaking, interrupted, reconnecting, offline, error
  */
 
-import { useGeminiLive } from "../../hooks/use-gemini-live";
+import { useGeminiLive, WakeStatus } from "../../hooks/use-gemini-live";
 import type { SessionState } from "../../lib/gemini-live/types";
 import { useEffect, useRef, useState } from "react";
 
@@ -21,20 +21,25 @@ interface LiveVoiceViewProps {
 
 // ── State metadata ─────────────────────────────────────────────────────────────
 
-const STATE_COPY: Record<SessionState, { label: string; hint: string }> = {
-  sleeping:      { label: "Dormindo",         hint: "Diga “Hey Jarvis”" },
-  wake_detected: { label: "Hey Jarvis detectado", hint: "Aguarde..." },
-  connecting:    { label: "Conectando",       hint: "Abrindo sessão com Gemini Live…" },
-  ready:         { label: "Pronta",           hint: "Toque no microfone para falar" },
-  listening:     { label: "Ouvindo",          hint: "Fale naturalmente" },
-  thinking:      { label: "Pensando",         hint: "" },
-  using_memory:  { label: "Consultando memória", hint: "Buscando no Arkan Vault…" },
-  speaking:      { label: "Falando",          hint: "Você pode interromper a qualquer momento" },
-  interrupted:   { label: "Interrompido",     hint: "" },
-  reconnecting:  { label: "Reconectando",     hint: "Retomando sessão…" },
-  offline:       { label: "Offline",          hint: "Sem conexão disponível" },
-  error:         { label: "Erro",             hint: "Toque para tentar novamente" },
-};
+function getVisualStateCopy(state: SessionState, captureActive: boolean, wakeStatus: WakeStatus): { label: string; hint: string } {
+  if (!captureActive) return { label: "Microfone Desligado", hint: "Captura pausada para privacidade" };
+  if (state === "ready" && wakeStatus === "listening") return { label: "Pronta", hint: "Diga “Hey Jarvis” ou toque no microfone" };
+  if (state === "disconnected" || state === "sleeping") return { label: "Dormindo", hint: "Diga “Hey Jarvis”" };
+
+  // Gemini modes
+  switch (state) {
+    case "connecting":   return { label: "Conectando", hint: "Abrindo sessão com Gemini Live…" };
+    case "listening":    return { label: "Ouvindo", hint: "Fale naturalmente" };
+    case "thinking":     return { label: "Pensando", hint: "" };
+    case "using_memory": return { label: "Consultando memória", hint: "Buscando no Arkan Vault…" };
+    case "speaking":     return { label: "Falando", hint: "Você pode interromper a qualquer momento" };
+    case "interrupted":  return { label: "Interrompido", hint: "" };
+    case "reconnecting": return { label: "Reconectando", hint: "Retomando sessão…" };
+    case "wake_detected": return { label: "Hey Jarvis detectado", hint: "Aguarde..." };
+    case "error":        return { label: "Erro", hint: "Tente reconectar" };
+    default:             return { label: "Desconectado", hint: "" };
+  }
+}
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
@@ -44,7 +49,28 @@ export function LiveVoiceView({ onSwitchToClassic }: LiveVoiceViewProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const prevInputRef = useRef("");
 
-  const copy = STATE_COPY[live.state];
+  const copy = getVisualStateCopy(live.state, live.captureActive, live.wakeStatus);
+
+  // Arkan diagnostics
+  const [arkanStatus, setArkanStatus] = useState<any>(null);
+  useEffect(() => {
+    const fetchArkan = async () => {
+      try {
+        const res = await fetch("/api/arkan/status");
+        if (res.ok) {
+          const data = await res.json();
+          setArkanStatus(data);
+        } else {
+          setArkanStatus(null);
+        }
+      } catch {
+        setArkanStatus(null);
+      }
+    };
+    fetchArkan();
+    const interval = setInterval(fetchArkan, 10000);
+    return () => clearInterval(interval);
+  }, []);
 
   // Accumulate full transcript history for the side panel.
   const [history, setHistory] = useState<{ user: string; hermes: string; ts: number }[]>([]);
@@ -164,23 +190,8 @@ export function LiveVoiceView({ onSwitchToClassic }: LiveVoiceViewProps) {
             <span className="lv-connect-icon" aria-hidden="true">◉</span>
             Reconectar
           </button>
-        ) : live.state === "sleeping" || live.state === "wake_detected" ? (
-           <div className="lv-diagnostic-panel" style={{ background: "rgba(0,0,0,0.5)", padding: "16px", borderRadius: "12px", border: "1px solid rgba(255,255,255,0.1)", fontSize: "13px", color: "#ccc", display: "grid", gap: "8px", width: "100%", maxWidth: "300px" }}>
-             <div className="lv-diag-header" style={{ color: "#a855f7", fontWeight: "bold", marginBottom: "8px" }}>Wake Diagnostics</div>
-             {live.wakeStatus !== "listening" && (
-                <div style={{ background: "rgba(239,68,68,0.2)", color: "#fca5a5", padding: "8px", borderRadius: "8px", textAlign: "center", marginBottom: "8px" }}>
-                   <strong>Wake service offline</strong>
-                </div>
-             )}
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Status:</span> <strong style={{ color: live.wakeStatus === "listening" ? "#4ade80" : "#fca5a5" }}>{live.wakeStatus}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Model:</span> <strong>{live.wakeModel}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Threshold:</span> <strong>{live.wakeThreshold}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Last Score:</span> <strong>{live.wakeScore.toFixed(3)}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Peak Score:</span> <strong>{live.wakePeakScore.toFixed(3)}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>PCM Frames:</span> <strong>{live.wakePcmFramesSent}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Wake Count:</span> <strong>{live.wakeCount}</strong></div>
-             <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Capture Active:</span> <strong style={{ color: live.captureActive ? "#4ade80" : "#fca5a5" }}>{live.captureActive ? "Yes" : "No"}</strong></div>
-           </div>
+        ) : live.state === "disconnected" || live.state === "sleeping" || live.state === "wake_detected" ? (
+          <div className="lv-placeholder" />
         ) : (
           <>
             <button
@@ -205,6 +216,58 @@ export function LiveVoiceView({ onSwitchToClassic }: LiveVoiceViewProps) {
             >
               Encerrar
             </button>
+          </>
+        )}
+      </div>
+
+      <div className="lv-diagnostic-panel" style={{ background: "rgba(0,0,0,0.5)", padding: "16px", borderRadius: "12px", border: "1px solid rgba(255,255,255,0.1)", fontSize: "13px", color: "#ccc", display: "grid", gap: "8px", width: "100%", maxWidth: "300px", margin: "20px auto 0" }}>
+        <div className="lv-diag-header" style={{ color: "#a855f7", fontWeight: "bold", marginBottom: "8px" }}>Wake & Arkan Diagnostics</div>
+        {live.wakeStatus !== "listening" && (
+           <div style={{ background: "rgba(239,68,68,0.2)", color: "#fca5a5", padding: "8px", borderRadius: "8px", textAlign: "center", marginBottom: "8px" }}>
+              <strong>Wake service offline</strong>
+           </div>
+        )}
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Wake Status:</span> <strong style={{ color: live.wakeStatus === "listening" ? "#4ade80" : "#fca5a5" }}>{live.wakeStatus}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}>
+          <span>Arkan Online:</span> 
+          <strong style={{ color: arkanStatus?.arkanOnline ? "#4ade80" : "#fca5a5" }}>
+            {arkanStatus ? (arkanStatus.arkanOnline ? "Yes" : "No") : "Buscando..."}
+          </strong>
+        </div>
+        {arkanStatus && (
+          <>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>API Contract:</span> <strong style={{ color: arkanStatus.contractCompatible ? "#4ade80" : "#fca5a5" }}>{arkanStatus.contractCompatible ? "Compatible" : "Incompatible"}</strong></div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Recall Available:</span> <strong style={{ color: arkanStatus.searchAvailable ? "#4ade80" : "#fca5a5" }}>{arkanStatus.searchAvailable ? "Yes" : "No"}</strong></div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Endpoint Mode:</span> <strong>{arkanStatus.mode}</strong></div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Health Latency:</span> <strong>{Math.round(arkanStatus.latencyMs)} ms</strong></div>
+          </>
+        )}
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Model:</span> <strong>{live.wakeModel}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Threshold:</span> <strong>{live.wakeThreshold}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Last Score:</span> <strong>{live.wakeScore.toFixed(3)}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Peak Score:</span> <strong>{live.wakePeakScore.toFixed(3)}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>PCM Frames:</span> <strong>{live.wakePcmFramesSent}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Wake Count:</span> <strong>{live.wakeCount}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Capture Active:</span> <strong style={{ color: live.captureActive ? "#4ade80" : "#fca5a5" }}>{live.captureActive ? "Yes" : "No"}</strong></div>
+        
+        <div className="lv-diag-header" style={{ color: "#a855f7", fontWeight: "bold", marginTop: "16px", marginBottom: "8px" }}>Session Diagnostics</div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Reconnections:</span> <strong>{live.reconnections}</strong></div>
+        <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Session Duration:</span> <strong>{live.sessionDurationSec}s</strong></div>
+        
+        {live.bootstrapMetrics && (
+          <>
+            <div className="lv-diag-header" style={{ color: "#a855f7", fontWeight: "bold", marginTop: "16px", marginBottom: "8px" }}>Bootstrap Context</div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Source:</span> <strong style={{ color: live.bootstrapMetrics.source === "unavailable" ? "#fca5a5" : "#4ade80" }}>{live.bootstrapMetrics.source}</strong></div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Age:</span> <strong>{Math.round(live.bootstrapMetrics.ageMs / 1000)}s</strong></div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Memories:</span> <strong>{live.bootstrapMetrics.count}</strong></div>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between" }}><span>Chars:</span> <strong>{live.bootstrapMetrics.chars}</strong></div>
+          </>
+        )}
+        {Object.keys(live.diagnosticIds || {}).length > 0 && (
+          <>
+            <div className="lv-diag-row" style={{ display: "flex", justifyContent: "space-between", marginTop: "8px", borderTop: "1px solid rgba(255,255,255,0.1)", paddingTop: "8px" }}>
+              <span>Diagnostic Keys:</span> <strong>{Object.keys(live.diagnosticIds).length}</strong>
+            </div>
           </>
         )}
       </div>

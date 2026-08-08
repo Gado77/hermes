@@ -10,7 +10,6 @@ describe("AudioCaptureEngine (Phase P1C Transition)", () => {
   afterEach(() => {
     audioCaptureEngine.commitTransition();
     // Use the explicit shutdown method we just added
-    // @ts-expect-error - testing internal state reset
     audioCaptureEngine.shutdown();
   });
 
@@ -85,5 +84,39 @@ describe("AudioCaptureEngine (Phase P1C Transition)", () => {
     audioCaptureEngine.commitTransition();
     assert.equal(engine.postWakeBuffer.length, 0);
     assert.equal(engine.transitionMode, false);
+  });
+
+  it("should survive 20 cycles of connect/disconnect while maintaining internal IDs", async () => {
+    // We can't actually do a real getUserMedia in node:test easily, 
+    // but we can mock the values and verify the singleton behavior.
+    const engine: any = audioCaptureEngine;
+    
+    // Simulate initial setup
+    engine.captureGeneration = 1;
+    engine.mediaStreamId = "mock-stream-id";
+    engine.audioContextGeneration = 12345;
+    engine.workletGeneration = 67890;
+    engine.ready = true;
+    engine.activeDestinations = new Set();
+    
+    const initialDiag = audioCaptureEngine.getDiagnostics();
+    
+    for (let i = 0; i < 20; i++) {
+      // Simulate Gemini Live connecting
+      audioCaptureEngine.addDestination("gemini-live");
+      assert.ok(engine.activeDestinations.has("gemini-live"));
+      
+      // Simulate Wake armed
+      audioCaptureEngine.addDestination("wake-detector");
+      
+      // Simulate Gemini Live disconnecting
+      audioCaptureEngine.removeDestination("gemini-live");
+      assert.ok(!engine.activeDestinations.has("gemini-live"));
+      assert.ok(engine.activeDestinations.has("wake-detector"));
+      
+      // Verify IDs did not change
+      const currentDiag = audioCaptureEngine.getDiagnostics();
+      assert.deepEqual(currentDiag, initialDiag);
+    }
   });
 });

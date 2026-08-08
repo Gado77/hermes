@@ -5,28 +5,38 @@
  * Consumed by: hooks/use-gemini-live.ts, /live-test, /
  */
 
+// ─── Capture mode ─────────────────────────────────────────────────────────────
+
+export type CaptureMode =
+  | "wake"         // waiting for Hey Jarvis
+  | "transition"   // wake word detected, processing greeting/buffer
+  | "gemini"       // actively sending PCM to Gemini
+  | "hard_off";    // microphone physically stopped, total privacy
+
 // ─── Session state ────────────────────────────────────────────────────────────
 
 export type SessionState =
-  | "sleeping"      // not yet connected (initial)
-  | "wake_detected" // wake word triggered, waiting to connect
+  | "disconnected"  // no WebSocket open
+  | "sleeping"      // wake listening, Gemini off
   | "connecting"    // fetching token + opening WS
-  | "ready"         // setupComplete received, mic off
-  | "listening"     // mic active, sending PCM
+  | "ready"         // setupComplete received, mic off (gemini capture mode off)
+  | "listening"     // mic active, receiving PCM
   | "thinking"      // model processing (after speech_end)
   | "using_memory"  // arkan_recall or arkan_remember in flight
   | "speaking"      // audio arriving / playing
   | "interrupted"   // barge-in handled
   | "reconnecting"  // goAway/error → trying to resume
-  | "offline"       // no connectivity
+  | "wake_detected" // wake word detected, waking up
   | "error";        // unrecoverable, shows error message
 
 // ─── Metric marks ─────────────────────────────────────────────────────────────
+
 
 export type MetricMark =
   // Session lifecycle
   | "session_connect_started"
   | "session_setup_complete"
+  | "wake_detected_at"
   // Audio input
   | "first_audio_input_sent"
   | "speech_started"
